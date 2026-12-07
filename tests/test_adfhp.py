@@ -41,10 +41,13 @@ socket_timeout_s = 5
 class Live:
     """Server on an ephemeral port with its own events file."""
 
-    def __init__(self, extra: str = ""):
+    def __init__(self, extra: str = "", tweak=None):
         self.td = tempfile.TemporaryDirectory()
         cfg = loads(CFG + extra)
+        if tweak:
+            tweak(cfg)
         cfg["events"]["path"] = str(Path(self.td.name, "events.jsonl"))
+        self.cfg = cfg
         self.srv = build(cfg, b"test-key", bind="127.0.0.1", port=0)
         self.port = self.srv.server_address[1]
         self.t = threading.Thread(target=self.srv.serve_forever, daemon=True)
@@ -55,7 +58,9 @@ class Live:
         c.request(method, path, body=body, headers=headers or {})
         r = c.getresponse()
         data = r.read()
-        hdrs = {k.lower(): v for k, v in r.getheaders()}
+        hdrs = {}
+        for k, v in r.getheaders():           # keep every Set-Cookie (session and visitor cookies)
+            hdrs[k.lower()] = hdrs[k.lower()] + "; " + v if k.lower() in hdrs else v
         c.close()
         return r.status, hdrs, data.decode("utf-8", "replace")
 
@@ -145,7 +150,7 @@ class HoneytokenTests(Base):
         st, h, _ = self.hp.req("POST", "/login", urllib.parse.urlencode({"username": "admin", "password": pw}),
                                {"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual((st, h["location"]), (302, "/admin/"))
-        cookie = h["set-cookie"].split(";")[0]
+        cookie = next(c.strip() for c in h["set-cookie"].split(";") if c.strip().startswith("ocs_session="))
         self.assertEqual(self.hp.req("GET", "/admin/", headers={"Cookie": cookie})[0], 200)
         hit = self.hp.events("honeytoken-used")[0]
         self.assertEqual((hit["severity"], hit["detail"]["issued_to"], hit["detail"]["token_transfer"]),
@@ -320,6 +325,218 @@ class DecoyUnitTests(unittest.TestCase):
         self.assertNotIn("<script>", html)
         self.assertIn("P&lt;b&gt;", html)
         self.assertIn("monitored honeypot &lt;x&gt;", html)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+def _validate(value, schema, path="$"):
+    """Strict copy of ADF's adfhp.event/v1 validator (adf/schema.py) for the schema subset the file uses."""
+    types = {"string": str, "integer": int, "object": dict, "null": type(None), "array": list, "boolean": bool}
+    errs = []
+    if "type" in schema:
+        ts = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+        if not any(isinstance(value, types[t]) and not (t == "integer" and isinstance(value, bool)) for t in ts):
+            return [f"{path}: expected {schema['type']}"]
+    if "const" in schema and value != schema["const"]:
+        errs.append(f"{path}: const")
+    if "enum" in schema and value not in schema["enum"]:
+        errs.append(f"{path}: enum")
+    if isinstance(value, str):
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            errs.append(f"{path}: pattern")
+        if len(value) > schema.get("maxLength", 1 << 30) or len(value) < schema.get("minLength", 0):
+            errs.append(f"{path}: length")
+    if isinstance(value, dict):
+        errs += [f"{path}.{k}: required" for k in schema.get("required", []) if k not in value]
+        for k, sub in schema.get("properties", {}).items():
+            if k in value:
+                errs += _validate(value[k], sub, f"{path}.{k}")
+    return errs
+
+
+def dns_query(name: str, qid: int = 0x1234) -> bytes:
+    q = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00"
+    return __import__("struct").pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0) + q + __import__("struct").pack("!HH", 1, 1)
+
+
+class ImprovementTests(unittest.TestCase):
+    def live(self, extra="", tweak=None):
+        hp = Live(extra, tweak)
+        self.addCleanup(hp.close)
+        return hp
+
+    def test_notice_header_optional_page_notice_mandatory(self):
+        hp = self.live(tweak=lambda c: c["notice"].__setitem__("header", False))
+        st, h, page = hp.req("GET", "/")
+        self.assertNotIn("x-honeypot-notice", h)
+        self.assertIn("monitored honeypot", page)
+        self.assertIn("honeypot", hp.req("GET", "/.well-known/security.txt")[2])
+        with self.assertRaises(ConfigError):
+            loads('[notice]\nheader = "no"\n')
+
+    def test_persona_varies_per_deployment(self):
+        a = self.live(tweak=lambda c: c["decoy"].__setitem__("persona_seed", 0))
+        b = self.live(tweak=lambda c: (c["decoy"].__setitem__("persona_seed", 1), c["server"].__setitem__("server_header", "auto")))
+        ta = re.search(r"<title>(.*?)</title>", a.req("GET", "/")[2]).group(1)
+        tb = re.search(r"<title>(.*?)</title>", b.req("GET", "/")[2]).group(1)
+        self.assertNotEqual(ta, tb)
+        self.assertIn(b.req("GET", "/")[1]["server"], decoys.SERVER_HEADERS)
+        with self.assertRaises(ConfigError):
+            loads("[server]\njitter_ms = [50, 10]\n")
+
+    def test_real_client_behind_trusted_proxy_only(self):
+        hp = self.live(tweak=lambda c: c["server"].__setitem__("trusted_proxies", ["127.0.0.1/32"]))
+        hp.req("GET", "/", headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.9"})
+        src = hp.events("first-contact")[0]["src"]
+        self.assertEqual((src["ip"], src["peer"]), ("203.0.113.9", "127.0.0.1"))
+        plain = self.live()
+        plain.req("GET", "/", headers={"X-Forwarded-For": "203.0.113.9"})
+        self.assertEqual(plain.events("first-contact")[0]["src"]["ip"], "127.0.0.1")
+
+    def test_signed_visitor_cookie(self):
+        hp = self.live()
+        h = hp.req("GET", "/")[1]
+        vid = re.search(r"ocs_vid=([0-9a-f]{16})\.[0-9a-f]{12}", h["set-cookie"])
+        self.assertTrue(vid)
+        cookie = re.search(r"ocs_vid=[0-9a-f.]+", h["set-cookie"]).group(0)
+        h2 = hp.req("GET", "/.env", headers={"Cookie": cookie})[1]
+        self.assertNotIn("set-cookie", h2)
+        self.assertEqual(hp.events("recon-bait")[0]["src"]["visitor"], vid.group(1))
+        forged = hp.req("GET", "/", headers={"Cookie": "ocs_vid=" + "0" * 16 + ".deadbeefdead"})[1]
+        self.assertIn("ocs_vid=", forged.get("set-cookie", ""))          # forged cookie not accepted
+
+    def test_tokens_survive_a_restart(self):
+        from adfhp.server import token_store
+        from adfhp.tokens import Tokens
+        hp = self.live()
+        pw = re.search(r"^ADMIN_PASSWORD=(\S+)$", hp.req("GET", "/.env")[2], re.M).group(1)
+        again = Tokens(b"test-key", store=token_store(hp.cfg))
+        self.assertEqual(again.lookup(pw, "pw")["ip"], "127.0.0.1")
+
+    def test_cap_never_hides_high_severity_and_reports_what_it_swallowed(self):
+        hp = self.live()
+        sink = hp.srv.hp.sink
+        sink.per_min = 2
+        for i in range(4):
+            sink.emit("scan", "medium", f"n{i}", "203.0.113.20")
+        sink.emit("honeytoken-used", "critical", "c", "203.0.113.20")
+        self.assertEqual(len([e for e in hp.events() if e["src"]["ip"] == "203.0.113.20"]), 3)
+        sink.window["203.0.113.20"][0] -= 61
+        sink.flush_rate_limited()
+        rl = hp.events("rate-limited")[0]
+        self.assertEqual(rl["detail"]["suppressed"], 2)
+
+    def test_identity_provider_guessing_and_honeytoken(self):
+        hp = self.live()
+        cfg = json.loads(hp.req("GET", "/realms/master/.well-known/openid-configuration")[2])
+        tok_path = urllib.parse.urlparse(cfg["token_endpoint"]).path
+        for u in ("admin", "root", "keycloak", "svc", "ops"):
+            st, _, body = hp.req("POST", tok_path, f"grant_type=password&client_id=admin-cli&username={u}&password=x",
+                                 {"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual((st, json.loads(body)["error"]), (401, "invalid_grant"))
+        g = hp.events("credential-guessing")
+        self.assertTrue(g and g[0]["severity"] == "high" and len(g[0]["detail"]["usernames"]) == 5)
+        pw = re.search(r"^ADMIN_PASSWORD=(\S+)$", hp.req("GET", "/.env")[2], re.M).group(1)
+        st, _, body = hp.req("POST", tok_path, urllib.parse.urlencode({"grant_type": "password", "client_id": "admin-cli",
+                                                                     "username": "admin", "password": pw}),
+                             {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertTrue(json.loads(body)["access_token"].startswith("decoy."))
+        self.assertEqual(hp.events("honeytoken-used")[0]["severity"], "critical")
+
+    def test_cloud_metadata_direct_and_via_ssrf_carry_the_external_canary(self):
+        hp = self.live('\n[[canary.external]]\nenv = "AWS_ACCESS_KEY_ID"\nvalue = "AKIAEXAMPLECANARY99"\n')
+        role = "/latest/meta-data/iam/security-credentials/" + decoys.META_ROLE
+        self.assertEqual(json.loads(hp.req("GET", role)[2])["AccessKeyId"], "AKIAEXAMPLECANARY99")
+        ssrf = hp.req("GET", "/api/v1/files?path=" + urllib.parse.quote("http://169.254.169.254" + role))[2]
+        self.assertEqual(json.loads(ssrf)["AccessKeyId"], "AKIAEXAMPLECANARY99")
+        vias = sorted(e["detail"]["via"] for e in hp.events("recon-bait") if e["severity"] == "high")
+        self.assertEqual(vias, ["direct", "ssrf"])
+
+    def test_bucket_listing_and_tfstate_carry_canaries(self):
+        hp = self.live()
+        self.assertIn("infra/terraform.tfstate", hp.req("GET", f"/{decoys.S3_BUCKET}/")[2])
+        state = json.loads(hp.req("GET", f"/{decoys.S3_BUCKET}/infra/terraform.tfstate")[2])
+        t = hp.srv.hp.tokens
+        self.assertEqual(state["outputs"]["reports_ldap_password"]["value"], t.canary_value("pw", t.canary_slot("127.0.0.1", 256)))
+
+    def test_callback_canaries_and_listener(self):
+        from adfhp.listener import Callbacks, DNSListener, HTTPListener
+        def cb(c):
+            c["canary"]["callback"] = {"http_base": "http://127.0.0.1:9/c", "dns_zone": "cb.example.org"}
+        hp = self.live(tweak=cb)
+        env = hp.req("GET", "/.env")[2]
+        tok = re.search(r"^BACKUP_SYNC_URL=http://127\.0\.0\.1:9/c/(cb[0-9a-f]{16})/latest\.tar\.gz$", env, re.M).group(1)
+        self.assertIn(f"S3_ENDPOINT=https://{tok}.cb.example.org", env)
+        lis = Callbacks(hp.cfg, b"test-key")
+        http_l = HTTPListener(("127.0.0.1", 0), lis)
+        threading.Thread(target=http_l.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (http_l.shutdown(), http_l.server_close()))
+        c = http.client.HTTPConnection("127.0.0.1", http_l.server_address[1], timeout=5)
+        c.request("GET", f"/c/{tok}/latest.tar.gz")
+        self.assertEqual(c.getresponse().status, 404)
+        c.close()
+        c = http.client.HTTPConnection("127.0.0.1", http_l.server_address[1], timeout=5)
+        c.request("GET", "/c/cb0000000000000000/latest.tar.gz")     # unknown token: no event
+        c.getresponse().read()
+        c.close()
+        dns_l = DNSListener(("127.0.0.1", 0), lis)
+        dns_l.start()
+        self.addCleanup(dns_l.sock.close)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(5)
+            s.sendto(dns_query(f"{tok}.cb.example.org"), ("127.0.0.1", dns_l.port))
+            self.assertEqual(s.recv(512)[3] & 0x0F, 3)                # NXDOMAIN
+            s.sendto(dns_query("www.example.com", 7), ("127.0.0.1", dns_l.port))
+            self.assertEqual(s.recv(512)[3] & 0x0F, 5)                # not our zone: REFUSED
+        hits = hp.events("canary-callback")
+        self.assertEqual(sorted(e["detail"]["channel"] for e in hits), ["dns", "http"])
+        self.assertTrue(all(e["severity"] == "critical" and e["detail"]["issued_to"] == "127.0.0.1" for e in hits))
+        with self.assertRaises(ConfigError):
+            loads('[canary.callback]\nhttp_base = "ftp://x"\n')
+
+    def test_ssh_banner_records_client_version(self):
+        from adfhp.services import SSHBanner
+        hp = self.live()
+        hp.cfg["ssh"]["port"] = 0
+        ssh = SSHBanner(hp.cfg, hp.srv.hp.sink, "127.0.0.1")
+        ssh.start()
+        self.addCleanup(ssh.stop)
+        with socket.create_connection(("127.0.0.1", ssh.port), timeout=5) as s:
+            self.assertTrue(s.recv(100).startswith(b"SSH-2.0-OpenSSH"))
+            s.sendall(b"SSH-2.0-paramiko_3.4.0\r\n")
+            s.recv(10)
+        for _ in range(50):
+            if hp.events("ssh-banner"):
+                break
+            time.sleep(0.05)
+        ev = hp.events("ssh-banner")[0]
+        self.assertEqual((ev["detail"]["client_version"], ev["decoy"]["service"]), ("SSH-2.0-paramiko_3.4.0", "ssh"))
+        with self.assertRaises(ConfigError):
+            loads('[ssh]\nbanner = "OpenSSH"\n')
+
+    def test_every_event_matches_the_shared_schema(self):
+        schema = json.loads((ROOT / "schema" / "adfhp.event.v1.json").read_text(encoding="utf-8"))
+        self.assertEqual(schema["properties"]["schema"]["const"], SCHEMA)
+        hp = self.live(tweak=lambda c: c["server"].__setitem__("trusted_proxies", ["127.0.0.1/32"]))
+        for m, p in [("GET", "/"), ("GET", "/.env"), ("GET", "/.git/config"), ("PUT", "/"),
+                     ("GET", "/api/v1/search?q=" + urllib.parse.quote("' UNION SELECT 1--")),
+                     ("GET", "/api/v1/diagnostics/ping?host=" + urllib.parse.quote("1;id")),
+                     ("GET", "/latest/meta-data/iam/security-credentials/" + decoys.META_ROLE)]:
+            hp.req(m, p, headers={"X-Forwarded-For": "203.0.113.44"})
+        hp.srv.hp.flush_summaries()
+        evs = hp.events()
+        self.assertGreater(len(evs), 6)
+        for e in evs:
+            self.assertEqual(_validate(e, schema), [], e["kind"])
+
+    def test_egress_check(self):
+        from adfhp.netcheck import check
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        open_port = srv.getsockname()[1]
+        res = dict(check([f"127.0.0.1:{open_port}", "127.0.0.1:1"], timeout=1, defaults=False))
+        self.assertEqual((res[f"tcp 127.0.0.1:{open_port}"], res["tcp 127.0.0.1:1"]), (True, False))
 
 
 if __name__ == "__main__":

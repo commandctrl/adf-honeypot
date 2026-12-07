@@ -4,6 +4,7 @@
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS test
 WORKDIR /opt/adf-honeypot
 COPY adfhp/ adfhp/
+COPY schema/ schema/
 COPY tests/ tests/
 # the image only builds if the tests pass on this interpreter (incl. the no-execution and notice tests)
 RUN python -I -m unittest discover -s tests -t . && touch .tests-passed

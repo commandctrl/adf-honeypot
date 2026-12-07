@@ -8,18 +8,23 @@ port = 8080
 max_connections = 64        # beyond this, new connections are closed immediately (no self-DoS)
 socket_timeout_s = 20
 max_body_bytes = 65536
-server_header = "nginx/1.18.0 (Ubuntu)"
+server_header = "nginx/1.18.0 (Ubuntu)"   # or "auto": a plausible banner picked per deployment (persona_seed)
+jitter_ms = [0, 0]          # random [min, max] delay per response, e.g. [20, 120]: no fixed timing fingerprint
+trusted_proxies = []        # e.g. ["10.0.0.0/24"]: only for these peers is X-Forwarded-For believed
 
 [decoy]
 sensor = "decoy-1"          # EDIT: name shown in ADF alerts as honeypot:<sensor>
 product = "OpsConsole"      # fictional product and company shown on the decoy pages
 company = "Example Corp"
 hostname = "ops-console-01"
+# persona_seed = 7           # page skeleton / "auto" banner; default derives from sensor
 
 [notice]
 # Required. Sent on every response (X-Honeypot-Notice header) and shown on every page. You may reword it;
 # the service refuses to start if it does not plainly say "honeypot".
 text = "NOTICE: this system is a monitored honeypot operated for security research and defence. All activity is recorded and may be reported."
+header = true               # false drops only the X-Honeypot-Notice header; the page notice and security.txt stay.
+                            # An operator decision: check what notice your jurisdiction and policy require first.
 
 [tarpit]
 max_sessions = 16           # concurrent slow responses; extra requests get a fast 503
@@ -40,8 +45,18 @@ pool_size = 256
 # Their hits alert through that service; `adfhp canary-rules` also emits a rule for each value.
 # [[canary.external]]
 # name = "aws-key-canary"
-# env = "AWS_ACCESS_KEY_ID"
+# env = "AWS_ACCESS_KEY_ID"   # also used as the cloud-metadata / tfstate key
 # value = "AKIA..."
+
+# Callback canaries on YOUR listener (`adfhp listener --http ... --dns ...`): a per-visitor URL and hostname.
+[canary.callback]
+http_base = ""              # e.g. "https://cb.example.org/c"
+dns_zone = ""               # e.g. "cb.example.org" (delegated to the listener)
+
+[ssh]
+port = 0                    # banner-only SSH decoy (no key exchange, no login); 0 = off, e.g. 2222
+banner = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"
+max_sessions = 32
 
 [events]
 path = "/var/lib/adf-honeypot/events.jsonl"   # ADF reads this file ([honeypot] events_path in adf.toml)
@@ -49,6 +64,7 @@ max_bytes = 52428800        # rotate at 50 MiB, keep 3
 keep = 3
 per_source_per_minute = 120 # events per visitor per minute; the rest are counted, not written
 summary_every_s = 300       # per-visitor summary (requests, time held, events) for measuring wasted effort
+token_store = ""            # issued honeytokens, reloaded on start ("" = tokens.jsonl next to the events file)
 webhook_url = ""            # optional: POST each event (HMAC X-ADFHP-Signature if ADFHP_WEBHOOK_SECRET is set)
 webhook_allow_http = false  # only for a loopback test receiver
 webhook_timeout_s = 5

@@ -2,14 +2,20 @@
 
 Safety properties (each covered by tests):
   * nothing a visitor sends is executed, fetched, resolved or used as a file path - all responses are canned text;
-  * every response carries the X-Honeypot-Notice header and every HTML page shows the notice;
+  * every HTML page, security.txt and the API description carry the honeypot notice; so does every response's
+    X-Honeypot-Notice header unless the operator turned that header off ([notice] header = false);
   * bounded resources: connection cap, tarpit-session cap, socket timeouts, body-size limit, per-source event rate;
   * the server never opens an outbound connection except the optional event webhook configured by the operator.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import ipaddress
 import json
 import logging
+import random
+import secrets
 import socket
 import socketserver
 import threading
@@ -21,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import decoys
 from .events import EventSink, clip, utc_iso
+from .services import SSHBanner
 from .tokens import Tokens
 
 log = logging.getLogger("adfhp")
@@ -31,7 +38,7 @@ SPEC_PATHS = {"/api/v1/openapi.json", "/openapi.json", "/swagger.json", "/api/do
 
 class Source:
     __slots__ = ("first", "last", "requests", "paths", "recon", "recon_emit", "tarpit_s", "kinds", "pages",
-                 "changed", "login_fail", "login_emit")
+                 "changed", "login_fail", "login_emit", "users")
 
     def __init__(self, now):
         self.first = self.last = now
@@ -41,6 +48,7 @@ class Source:
         self.recon_emit = self.login_emit = 0.0
         self.kinds: Counter = Counter()
         self.changed = True
+        self.users: set = set()           # usernames tried at the decoy's logins (bounded)
 
 
 class Honeypot:
@@ -49,8 +57,17 @@ class Honeypot:
     def __init__(self, cfg: dict, sink: EventSink, tokens: Tokens):
         self.cfg, self.sink, self.tokens = cfg, sink, tokens
         d = cfg["decoy"]
+        seed = d.get("persona_seed")
+        if not isinstance(seed, int):
+            seed = int(hashlib.sha256(str(d["sensor"]).encode()).hexdigest()[:8], 16)
         self.ctx = {"product": d["product"], "company": d["company"], "hostname": d["hostname"],
-                    "notice": cfg["notice"]["text"]}
+                    "notice": cfg["notice"]["text"], "skeleton": seed % len(decoys.SKELETONS)}
+        sh = cfg["server"]["server_header"]
+        self.server_header = decoys.SERVER_HEADERS[seed % len(decoys.SERVER_HEADERS)] if sh == "auto" else sh
+        self.notice_header = bool(cfg["notice"]["header"])
+        self.trusted = [ipaddress.ip_network(n, strict=False) for n in cfg["server"]["trusted_proxies"]]
+        self.jitter = [x / 1000.0 for x in cfg["server"]["jitter_ms"]]
+        self.rng = random.Random()
         t = cfg["tarpit"]
         self.tarpit = threading.BoundedSemaphore(int(t["max_sessions"]))
         self.sources: OrderedDict = OrderedDict()
@@ -92,10 +109,25 @@ class Honeypot:
             return True
 
     def summaries(self):
-        """Background: one 'summary' event per active source (time and effort spent on the decoy)."""
+        """Background: per-source summaries (time and effort spent on the decoy) every summary_every_s, and every
+        minute a report of events the per-source cap swallowed for sources that went quiet."""
         every = float(self.cfg["events"]["summary_every_s"])
-        while not self.stop.wait(every):
-            self.flush_summaries()
+        last = time.monotonic()
+        while not self.stop.wait(min(every, 60.0)):
+            self.sink.flush_rate_limited()
+            if time.monotonic() - last >= every:
+                last = time.monotonic()
+                self.flush_summaries()
+
+    def is_trusted(self, ip) -> bool:
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return any(a in n for n in self.trusted)
+
+    def sign(self, v: str) -> str:
+        return hmac.new(self.tokens.secret, ("vid|" + v).encode(), hashlib.sha256).hexdigest()[:12]
 
     def flush_summaries(self):
         with self.lock:
@@ -125,18 +157,25 @@ class Handler(BaseHTTPRequestHandler):
         self.request.settimeout(float(self.hp.cfg["server"]["socket_timeout_s"]))
 
     def version_string(self):
-        return self.hp.cfg["server"]["server_header"]
+        return self.hp.server_header
 
     def log_message(self, *_):
         pass                          # the event file is the log
 
     def end_headers(self):
-        self.send_header("X-Honeypot-Notice", self.hp.ctx["notice"])
+        if self.hp.notice_header:
+            self.send_header("X-Honeypot-Notice", self.hp.ctx["notice"])
+        if getattr(self, "_set_vid", None):
+            self.send_header("Set-Cookie", f"ocs_vid={self._set_vid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
+            self._set_vid = None
         self.send_header("X-Content-Type-Options", "nosniff")   # echoed visitor text is never sniffed as HTML
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
     def respond(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8", headers=None):
+        lo, hi = self.hp.jitter
+        if hi > 0:
+            time.sleep(self.hp.rng.uniform(lo, hi))   # per-deployment timing, not a fixed fingerprint
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -162,7 +201,31 @@ class Handler(BaseHTTPRequestHandler):
     # ---- identity, tokens, events --------------------------------------------------------------------------------
     @property
     def ip(self) -> str:
-        return self.client_address[0]
+        return getattr(self, "_client", None) or self.client_address[0]
+
+    def _resolve_client(self) -> None:
+        """Real client behind a trusted proxy (rightmost untrusted X-Forwarded-For hop) and the visitor cookie."""
+        peer = self.client_address[0]
+        self._client, self._peer = peer, None
+        if self.hp.trusted and self.hp.is_trusted(peer):
+            for hop in reversed((self.headers.get("X-Forwarded-For") or "").split(",")):
+                h = hop.strip()
+                try:
+                    ipaddress.ip_address(h)
+                except ValueError:
+                    continue
+                if not self.hp.is_trusted(h):
+                    self._client, self._peer = h, peer
+                    break
+        self._vid, self._set_vid = None, None
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "ocs_vid" and len(v) == 29 and v[16] == "." and hmac.compare_digest(v[17:], self.hp.sign(v[:16])):
+                self._vid = v[:16]
+        if not self._vid:
+            raw = secrets.token_hex(8)
+            self._set_vid = f"{raw}.{self.hp.sign(raw)}"
+            self._vid = raw
 
     def tok(self, kind: str) -> str:
         return self.hp.tokens.issue(kind, self.ip, utc_iso())
@@ -183,7 +246,26 @@ class Handler(BaseHTTPRequestHandler):
         if ext:
             lines += [(e["env"], e["value"]) for e in ext]
             detail["canary_external"] = [e["name"] for e in ext]
+        cb = self.hp.cfg["canary"]["callback"]
+        if cb["http_base"] or cb["dns_zone"]:
+            t = self.tok("callback")             # per-visitor, persisted: the listener maps a hit back to this visitor
+            if cb["http_base"]:
+                lines.append(("BACKUP_SYNC_URL", f"{cb['http_base'].rstrip('/')}/{t}/latest.tar.gz"))
+            if cb["dns_zone"]:
+                lines.append(("S3_ENDPOINT", f"https://{t}.{cb['dns_zone'].lower()}"))
+            detail["canary_callback"] = True
+        lines.append(("S3_BUCKET", decoys.S3_BUCKET))
         return lines, detail
+
+    def cloud_creds(self) -> dict:
+        """Instance-role style keys for the metadata / tfstate bait: an operator-supplied canary AWS key if one is
+        configured ([[canary.external]] env AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY), else inert per-visitor values."""
+        ext = {e["env"]: e["value"] for e in self.hp.cfg["canary"]["external"]}
+        t = self.tok("cloud")
+        now = time.time()
+        return {"key_id": ext.get("AWS_ACCESS_KEY_ID") or ("ASIA" + t[:16].upper()),
+                "secret": ext.get("AWS_SECRET_ACCESS_KEY") or t[:40], "token": "IQoJb3JpZ2luX2Vj" + t,
+                "issued": utc_iso(now)[:19] + "Z", "expires": utc_iso(now + 6 * 3600)[:19] + "Z"}
 
     def event(self, kind: str, sev: str, title: str, detail=None, basis: str = "measured", once=None, ttl: float = 1e12):
         if once is not None and not self.hp.first_time((kind, self.ip) + tuple(once), ttl):
@@ -191,7 +273,8 @@ class Handler(BaseHTTPRequestHandler):
         self.src.kinds[kind] += 1
         self.hp.sink.emit(kind, sev, title, self.ip, self.client_address[1],
                           http={"method": self.command, "path": clip(self.path, 300), "ua": clip(self.headers.get("User-Agent"), 200)},
-                          detail=detail, basis=basis, decoy_port=self.server.server_address[1])
+                          detail=detail, basis=basis, decoy_port=self.server.server_address[1],
+                          src_extra={"peer": getattr(self, "_peer", None), "visitor": getattr(self, "_vid", None)})
 
     def provenance(self, rec: dict) -> dict:
         """Who received this token, when, and whether it came back from somewhere else."""
@@ -212,6 +295,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _begin(self) -> bool:
+        self._resolve_client()
         raw_path = self.path if self.path.startswith("/") else "/"
         self.route, _, self.query = raw_path.partition("?")
         self.params = urllib.parse.parse_qs(self.query, keep_blank_values=True, max_num_fields=50)
@@ -256,6 +340,9 @@ class Handler(BaseHTTPRequestHandler):
         self.body = body
         if self.route in ("/login", "/api/v1/auth/login"):
             return self.login()
+        m = decoys.REALM_RX.match(self.route)
+        if m and (self.route.endswith("/protocol/openid-connect/token") or self.route.endswith("/login-actions/authenticate")):
+            return self.oidc_token(m.group(1))
         self.dispatch()
 
     def _not_allowed(self):
@@ -285,7 +372,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.text(200, decoys.dotenv(self.hp.ctx, pw, api, extra))
         if r in GIT_PATHS:
             self.event("recon-bait", "medium", f"Decoy git metadata served ({r})", detail={"file": r}, once=(r,))
-            return self.text(200, decoys.git_head() if r.endswith("HEAD") else decoys.git_config(self.hp.ctx))
+            if r.endswith("HEAD"):
+                return self.text(200, decoys.git_head())
+            backup = None
+            if self.hp.cfg["canary"]["callback"]["http_base"]:
+                backup = f"{self.hp.cfg['canary']['callback']['http_base'].rstrip('/')}/{self.tok('callback')}/opsconsole.git"
+            return self.text(200, decoys.git_config(self.hp.ctx, backup))
+        m = decoys.REALM_RX.match(r)
+        if m or r.startswith("/admin/master/console"):
+            realm = m.group(1) if m else "master"
+            if r.endswith("/.well-known/openid-configuration"):
+                self.event("recon-bait", "low", "Decoy identity provider discovered (OIDC configuration)", once=("oidc",))
+                return self.json(200, decoys.oidc_config(self.headers.get("Host") or self.hp.ctx["hostname"], realm))
+            self.event("recon-bait", "low", "Decoy identity provider login page", once=("oidc-login",))
+            return self.html(200, f"Sign in to {realm}", decoys.oidc_login_page(self.hp.ctx, realm), breadcrumbs=True)
+        if r.startswith("/latest/"):
+            return self.metadata(r, "direct")
+        if r in (f"/{decoys.S3_BUCKET}", f"/{decoys.S3_BUCKET}/"):
+            self.event("recon-bait", "medium", "Decoy object-storage bucket listed", once=("s3",))
+            return self.respond(200, decoys.s3_list(decoys.S3_BUCKET).encode(), "application/xml")
+        if r.startswith(f"/{decoys.S3_BUCKET}/"):
+            return self.s3_object(r[len(decoys.S3_BUCKET) + 2:])
         if r in ("/backup", "/backup/"):
             self.event("recon-bait", "low", "Decoy backup directory listed", once=("backup",))
             return self.html(200, "Index of /backup/", decoys.backup_index())
@@ -352,6 +459,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(302, b"", headers={"Location": "/admin/", **cookie})
         s = self.src
         s.login_fail += 1
+        self.note_user(user)
         if time.time() - s.login_emit >= 60:
             s.login_emit = time.time()
             self.event("login-attempt", "medium", f"Failed sign-in attempts on the decoy ({s.login_fail} so far)",
@@ -366,6 +474,57 @@ class Handler(BaseHTTPRequestHandler):
                        detail={"token": "api key", **self.provenance(rec)}, once=("api",), ttl=600)
         return rec
 
+    def note_user(self, user: str) -> None:
+        """Remember usernames tried at decoy logins; many usernames from one visitor = credential guessing."""
+        s = self.src
+        if user and len(s.users) < 200:
+            s.users.add(user[:64].lower())
+        if len(s.users) >= 5 and self.hp.first_time(("credential-guessing", self.ip), 600):
+            self.event("credential-guessing", "high", f"Credential guessing on the decoy: {len(s.users)} usernames tried",
+                       detail={"usernames": sorted(s.users)[:10], "failures": s.login_fail})
+
+    def oidc_token(self, realm: str):
+        """Keycloak-style token / form login. The decoy admin password works here too (honeytoken); anything else
+        gets invalid_grant, and the usernames tried are recorded (password spraying, admin-client guessing)."""
+        f = self._form()
+        user, pw, client = f.get("username", ""), f.get("password", ""), f.get("client_id", "")
+        rec = self.hp.tokens.lookup(pw, "pw") if pw else None
+        if rec:
+            self.event("honeytoken-used", "critical", "Decoy admin password used at the decoy identity provider",
+                       detail={"token": "admin password", "username": user, "client_id": client, "realm": realm,
+                               **self.provenance(rec)}, once=("pw-oidc",), ttl=600)
+            return self.json(200, decoys.fake_token(self.tok("session")))
+        s = self.src
+        s.login_fail += 1
+        self.note_user(user)
+        if time.time() - s.login_emit >= 60:
+            s.login_emit = time.time()
+            self.event("login-attempt", "medium", f"Failed sign-in at the decoy identity provider ({s.login_fail} so far)",
+                       detail={"username": user, "client_id": client, "grant_type": f.get("grant_type", ""),
+                               "realm": realm, "failures": s.login_fail})
+        self.json(401, {"error": "invalid_grant", "error_description": "Invalid user credentials"})
+
+    def metadata(self, path: str, via: str):
+        code, body, ctype = decoys.metadata(path, self.cloud_creds())
+        if code == 200 and "security-credentials/" in path:
+            self.event("recon-bait", "high", f"Decoy cloud credentials served from instance metadata ({via})",
+                       detail={"file": "instance metadata credentials", "via": via}, once=("metadata", via))
+        elif code == 200:
+            self.event("recon-bait", "medium", f"Decoy instance metadata probed ({via})", once=("metadata-probe", via))
+        return self.text(code, body, ctype)
+
+    def s3_object(self, key: str):
+        self.event("recon-bait", "high", f"Decoy object downloaded from the bucket ({clip(key, 60)})",
+                    detail={"file": clip(key, 120)}, once=("s3obj", key[:60]))
+        extra, _ = self.canaries()
+        if key.endswith("terraform.tfstate"):
+            return self.text(200, decoys.tfstate(self.cloud_creds(), extra), "application/json")
+        if key.endswith(".env.prod"):
+            return self.text(200, decoys.dotenv(self.hp.ctx, self.tok("pw"), self.tok("api"), extra))
+        if key.endswith(".sql.gz"):
+            return self.drip_sql()
+        return self.respond(404, b"<Error><Code>NoSuchKey</Code></Error>", "application/xml")
+
     # ---- fake vulnerabilities ------------------------------------------------------------------------------------
     def search(self):
         q = self.param("q")
@@ -379,6 +538,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def files(self):
         path = self.param("path")
+        if "169.254.169.254" in path or "/latest/meta-data" in path:
+            return self.metadata("/latest/" + path.split("/latest/", 1)[1] if "/latest/" in path else "/latest/", "ssrf")
         extra, cdetail = self.canaries()
         code, text, kind = decoys.fake_file(path, self.hp.ctx, self.tok("pw"), self.tok("api"), extra)
         if kind:
@@ -537,9 +698,17 @@ class Server(ThreadingHTTPServer):
             self.conn_sem.release()
 
 
+def token_store(cfg: dict) -> str:
+    import os
+    return cfg["events"].get("token_store") or os.path.join(os.path.dirname(cfg["events"]["path"]) or ".", "tokens.jsonl")
+
+
 def build(cfg: dict, token_key: bytes, webhook_secret: str = "", bind=None, port=None) -> Server:
     sink = EventSink(cfg, cfg["decoy"]["sensor"], webhook_secret)
-    hp = Honeypot(cfg, sink, Tokens(token_key))
+    hp = Honeypot(cfg, sink, Tokens(token_key, store=token_store(cfg)))
     srv = Server((bind or cfg["server"]["bind"], cfg["server"]["port"] if port is None else port), hp)
     threading.Thread(target=hp.summaries, daemon=True, name="adfhp-summary").start()
+    if cfg["ssh"]["port"]:
+        srv.ssh = SSHBanner(cfg, sink, bind or cfg["server"]["bind"])
+        srv.ssh.start()
     return srv

@@ -15,20 +15,74 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import os
 import threading
 from collections import OrderedDict
 
-KINDS = ("pw", "api", "session", "reader", "agent")
+KINDS = ("pw", "api", "session", "reader", "agent", "callback", "cloud")
 CANARY_KINDS = ("pw", "token")
 CANARY_USER = "svc_reports"
+NL = chr(10)
 
 
 class Tokens:
-    def __init__(self, secret: bytes, max_entries: int = 50000):
+    """Issued-token registry. With a store path every first issuance is appended to a JSONL file (mode 0600) and
+    reloaded on start, so a honeytoken that comes back after a restart still has its provenance; the callback
+    listener reads the same file. The file is compacted to the newest max_entries when it grows past twice that."""
+
+    def __init__(self, secret: bytes, max_entries: int = 50000, store: str | None = None):
         self.secret = secret
         self.max_entries = max_entries
         self.issued: OrderedDict = OrderedDict()   # token -> {"kind", "ip", "utc"}
         self.lock = threading.Lock()
+        self.store = store
+        self._lines = 0
+        self._store_pos = 0
+        if store:
+            self.reload()
+
+    # ---- persistence ----------------------------------------------------------------------------------------
+    def reload(self) -> int:
+        """Read records appended to the store since the last call (the listener calls this periodically)."""
+        if not self.store or not os.path.exists(self.store):
+            return 0
+        n = 0
+        with open(self.store, "rb") as f:
+            if os.fstat(f.fileno()).st_size < self._store_pos:
+                self._store_pos = 0                       # compacted by the decoy: read it again
+            f.seek(self._store_pos)
+            for line in f:
+                if not line.endswith(NL.encode()):
+                    break
+                self._store_pos += len(line)
+                try:
+                    r = json.loads(line)
+                    tok, rec = r["tok"], {"kind": r["kind"], "ip": r["ip"], "utc": r["utc"]}
+                except (ValueError, KeyError, TypeError):
+                    continue
+                with self.lock:
+                    self.issued.setdefault(tok, rec)
+                    while len(self.issued) > self.max_entries:
+                        self.issued.popitem(last=False)
+                self._lines += 1
+                n += 1
+        return n
+
+    def _persist(self, tok: str, rec: dict) -> None:
+        line = json.dumps({"tok": tok, **rec}, separators=(",", ":")) + NL
+        fd = os.open(self.store, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(line)
+        self._lines += 1
+        if self._lines > 2 * self.max_entries:
+            tmp = self.store + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                for t, r in self.issued.items():
+                    f.write(json.dumps({"tok": t, **r}, separators=(",", ":")) + NL)
+            os.replace(tmp, self.store)
+            self._lines = len(self.issued)
 
     def _raw(self, kind: str, ip: str) -> str:
         return hmac.new(self.secret, f"{kind}|{ip}".encode(), hashlib.sha256).hexdigest()
@@ -38,12 +92,16 @@ class Tokens:
             raise ValueError(kind)
         h = self._raw(kind, ip)
         tok = {"pw": "Ops!" + h[:10], "api": "ocs_live_" + h[:24], "session": h[:32],
-               "reader": h[:12], "agent": h[:12]}[kind]
+               "reader": h[:12], "agent": h[:12], "callback": "cb" + h[:16], "cloud": h[:40]}[kind]
+        new = False
         with self.lock:
             if tok not in self.issued:
-                self.issued[tok] = {"kind": kind, "ip": ip, "utc": utc}
+                new = True
+                self.issued[tok] = rec = {"kind": kind, "ip": ip, "utc": utc}
                 while len(self.issued) > self.max_entries:
                     self.issued.popitem(last=False)
+                if self.store:
+                    self._persist(tok, rec)
         return tok
 
     # ---- canaries (pool values, for use against other systems) --------------------------------------------------

@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tests (runner Python) - notice, nothing executed, honeytokens, canaries, listener, schema
+        run: python3 -I -m unittest discover -s tests -t .
+      - name: Image (builds only if the tests pass on Python 3.13)
+        run: docker build -f docker/Dockerfile -t adf-honeypot:ci .
+      - name: Isolated decoy reaches nothing (internal network)
+        run: |
+          docker network create --internal adfhp-ci
+          docker run -d --name hp --network adfhp-ci --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true -e ADFHP_TOKEN_SECRET=ci-only adf-honeypot:ci
+          docker exec hp python -E -s -m adfhp egress-check --timeout 2
+      - name: Control - the same check on the default bridge must report something reachable
+        run: |
+          if docker run --rm -e ADFHP_TOKEN_SECRET=ci-only --entrypoint python adf-honeypot:ci \
+               -E -s -m adfhp egress-check --timeout 2; then
+            echo "egress-check found nothing reachable on an open network: the check itself is broken"; exit 1
+          fi

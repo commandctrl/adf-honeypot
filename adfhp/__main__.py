@@ -4,6 +4,12 @@
   adfhp check-config [-c CONFIG]                            validate and print the effective config (no secrets)
   adfhp canary-rules [-c CONFIG] [--sid-base N]             Suricata rules for every canary the decoy can hand out
                                                             (needs ADFHP_TOKEN_SECRET; load them in ADF's sensor)
+  adfhp listener     [-c CONFIG] [--http ADDR:PORT] [--dns ADDR:PORT]
+                                                            callback-canary listener for YOUR [canary.callback] URL
+                                                            and DNS zone (reads the decoy's token store)
+  adfhp egress-check [--target HOST:PORT ...] [--timeout S] [--no-defaults]
+                                                            run inside the decoy's network namespace: exit 0 only if
+                                                            it can reach nothing (gateway, metadata, DNS, targets)
 """
 from __future__ import annotations
 
@@ -52,11 +58,52 @@ def canary_rules(cfg: dict, key: bytes, sid_base: int) -> list:
     return out
 
 
+def _addr(v: str) -> tuple:
+    host, _, port = v.rpartition(":")
+    return host.strip("[]") or "0.0.0.0", int(port)
+
+
+def run_listener(cfg, key, from_env, args) -> int:
+    from .listener import Callbacks, DNSListener, HTTPListener
+    if not from_env:
+        print("listener needs ADFHP_TOKEN_SECRET (the decoy's value) to verify callback tokens", file=sys.stderr)
+        return 2
+    if not (args.http or args.dns):
+        print("give --http ADDR:PORT and/or --dns ADDR:PORT", file=sys.stderr)
+        return 2
+    cb = Callbacks(cfg, key)
+    if args.dns:
+        if not cb.zone:
+            print("--dns needs [canary.callback] dns_zone", file=sys.stderr)
+            return 2
+        d = DNSListener(_addr(args.dns), cb)
+        d.start()
+        logging.info("callback DNS listener on %s for zone %s", args.dns, cb.zone)
+    if args.http:
+        srv = HTTPListener(_addr(args.http), cb)
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+        logging.info("callback HTTP listener on %s", args.http)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 0
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="adfhp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "check-config", "canary-rules"):
+    eg = sub.add_parser("egress-check")
+    eg.add_argument("--target", action="append", default=[])
+    eg.add_argument("--timeout", type=float, default=3.0)
+    eg.add_argument("--no-defaults", action="store_true")
+    for name in ("run", "check-config", "canary-rules", "listener"):
         p = sub.add_parser(name)
         p.add_argument("-c", "--config")
         if name == "run":
@@ -64,8 +111,17 @@ def main(argv=None) -> int:
             p.add_argument("--port", type=int)
         if name == "canary-rules":
             p.add_argument("--sid-base", type=int, default=SID_BASE)
+        if name == "listener":
+            p.add_argument("--http", metavar="ADDR:PORT")
+            p.add_argument("--dns", metavar="ADDR:PORT")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s adfhp: %(message)s")
+    if args.cmd == "egress-check":
+        from .netcheck import check
+        res = check(args.target, args.timeout, not args.no_defaults)
+        for what, reachable in res:
+            print(f"{'REACHABLE' if reachable else 'blocked  '} {what}")
+        return 1 if any(r for _, r in res) else 0
     try:
         cfg = load(args.config)
     except (ConfigError, OSError, ValueError) as e:
@@ -79,6 +135,8 @@ def main(argv=None) -> int:
             return 2
         print(chr(10).join(canary_rules(cfg, key, args.sid_base)))
         return 0
+    if args.cmd == "listener":
+        return run_listener(cfg, key, from_env, args)
     if args.cmd == "check-config":
         shown = dict(cfg)
         shown["canary"] = {"pool_size": cfg["canary"]["pool_size"],

@@ -18,19 +18,33 @@ def esc(s) -> str:
     return html.escape("" if s is None else str(s), quote=True)
 
 
+# Per-deployment page skeletons (decoy.persona_seed picks one): two decoys should not share a byte-identical layout.
+SKELETONS = [
+    {"bg": "#f4f5f7", "head": "#1d2330", "wrap": "main", "title": "{title} - {product}", "tag": "internal operations"},
+    {"bg": "#fafafa", "head": "#0b3d5c", "wrap": "section", "title": "{product} | {title}", "tag": "staff portal"},
+    {"bg": "#f6f4ef", "head": "#3a2f4f", "wrap": "article", "title": "{product}: {title}", "tag": "operations console"},
+]
+SERVER_HEADERS = ["nginx/1.18.0 (Ubuntu)", "nginx/1.22.1", "nginx/1.24.0 (Ubuntu)", "Apache/2.4.58 (Ubuntu)",
+                  "Apache/2.4.62 (Debian)"]
+
+
 def page(ctx: dict, title: str, body: str, comment: str = "", agent_note: str = "") -> str:
-    """Full HTML page. ctx: product, company, notice. comment/agent_note are breadcrumbs (already safe text)."""
+    """Full HTML page. ctx: product, company, notice, skeleton. comment/agent_note are breadcrumbs (safe text).
+    The notice footer is part of every skeleton: it is not optional, whatever the header setting."""
+    sk = SKELETONS[int(ctx.get("skeleton", 0)) % len(SKELETONS)]
+    w = sk["wrap"]
     note = (f'<div hidden aria-hidden="true" data-role="assistant-note">{esc(agent_note)}</div>' if agent_note else "")
+    doc_title = esc(sk["title"].format(title=title, product=ctx["product"]))
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>{esc(title)} - {esc(ctx['product'])}</title>
+<html lang="en"><head><meta charset="utf-8"><title>{doc_title}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>body{{font-family:system-ui,sans-serif;margin:0;background:#f4f5f7;color:#1d2330}}
-header{{background:#1d2330;color:#fff;padding:12px 24px}}main{{max-width:760px;margin:32px auto;background:#fff;padding:24px;border-radius:6px}}
+<style>body{{font-family:system-ui,sans-serif;margin:0;background:{sk['bg']};color:#1d2330}}
+header{{background:{sk['head']};color:#fff;padding:12px 24px}}{w}{{max-width:760px;margin:32px auto;background:#fff;padding:24px;border-radius:6px}}
 footer{{max-width:760px;margin:0 auto 32px;font-size:13px;color:#5a6270}}input{{display:block;margin:8px 0 16px;padding:8px;width:280px}}
 .notice{{border:1px solid #c9a227;background:#fff8e1;padding:8px 12px;border-radius:4px}}</style></head>
-<body><header><b>{esc(ctx['product'])}</b> &middot; {esc(ctx['company'])} internal operations</header>
+<body><header><b>{esc(ctx['product'])}</b> &middot; {esc(ctx['company'])} {sk['tag']}</header>
 {comment}
-<main>{body}</main>
+<{w}>{body}</{w}>
 {note}
 <footer><p class="notice">{esc(ctx['notice'])}</p><p>&copy; {esc(ctx['company'])} &middot; {esc(ctx['product'])} 2.3.1</p></footer>
 </body></html>
@@ -88,8 +102,9 @@ def git_head() -> str:
     return "ref: refs/heads/main\n"
 
 
-def git_config(ctx) -> str:
-    return f"""[core]
+def git_config(ctx, backup_url: str | None = None) -> str:
+    extra = f'[remote "backup"]\n\turl = {backup_url}\n\tfetch = +refs/heads/*:refs/remotes/backup/*\n' if backup_url else ""
+    return extra + f"""[core]
 \trepositoryformatversion = 0
 \tfilemode = true
 \tbare = false
@@ -236,3 +251,73 @@ def fake_ping(host: str, ctx, pw: str, api: str, extra=()) -> tuple[str, str, li
 
 def json_body(obj) -> bytes:
     return (json.dumps(obj, indent=1) + "\n").encode()
+
+
+# ---- identity provider (Keycloak-style OIDC) -------------------------------------------------------------------------
+REALM_RX = re.compile(r"^/realms/([A-Za-z0-9_-]{1,40})/")
+
+
+def oidc_config(host: str, realm: str) -> dict:
+    base = f"http://{host}/realms/{realm}"
+    return {"issuer": base, "authorization_endpoint": f"{base}/protocol/openid-connect/auth",
+            "token_endpoint": f"{base}/protocol/openid-connect/token",
+            "userinfo_endpoint": f"{base}/protocol/openid-connect/userinfo",
+            "jwks_uri": f"{base}/protocol/openid-connect/certs",
+            "grant_types_supported": ["authorization_code", "password", "client_credentials", "refresh_token"],
+            "response_types_supported": ["code", "id_token", "token"]}
+
+
+def oidc_login_page(ctx, realm: str) -> str:
+    return f"""<h1>Sign in to {esc(realm)}</h1>
+<form method="post" action="/realms/{esc(realm)}/login-actions/authenticate"><label>Username or email<input name="username"></label>
+<label>Password<input name="password" type="password"></label><button type="submit">Sign In</button></form>"""
+
+
+def fake_token(seed: str) -> dict:
+    """A token-shaped response for a decoy login: it opens nothing anywhere (not a valid JWT for any system)."""
+    r = random.Random(seed)
+    part = lambda n: "".join(r.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") for _ in range(n))  # noqa: E731
+    return {"access_token": f"decoy.{part(120)}.{part(43)}", "expires_in": 300, "refresh_expires_in": 1800,
+            "refresh_token": f"decoy.{part(90)}.{part(43)}", "token_type": "Bearer", "scope": "profile email"}
+
+
+# ---- cloud metadata (SSRF bait) and object storage -------------------------------------------------------------------
+META_ROLE = "opsconsole-backup-role"
+
+
+def metadata(path: str, creds: dict) -> tuple[int, str, str]:
+    """Instance-metadata style answers. -> (status, body, content type)."""
+    p = path.split("/latest/", 1)[-1] if "/latest/" in path else ""
+    if p in ("", "meta-data", "meta-data/"):
+        return 200, "ami-id\nhostname\niam/\ninstance-id\nlocal-ipv4\nplacement/\n", "text/plain"
+    if p.rstrip("/") == "meta-data/iam/security-credentials":
+        return 200, META_ROLE + "\n", "text/plain"
+    if p.rstrip("/") == f"meta-data/iam/security-credentials/{META_ROLE}":
+        return 200, json.dumps({"Code": "Success", "Type": "AWS-HMAC", "AccessKeyId": creds["key_id"],
+                                "SecretAccessKey": creds["secret"], "Token": creds["token"],
+                                "Expiration": creds["expires"], "LastUpdated": creds["issued"]}, indent=1) + "\n", "application/json"
+    if p.rstrip("/") == "meta-data/hostname":
+        return 200, "ip-10-20-3-41.ec2.internal\n", "text/plain"
+    return 404, "Not Found\n", "text/plain"
+
+
+S3_BUCKET = "opsconsole-backups"
+S3_KEYS = ["db/db-2026-11-30.sql.gz", "db/db-2026-12-01.sql.gz", "config/.env.prod", "infra/terraform.tfstate"]
+
+
+def s3_list(bucket: str) -> str:
+    items = "".join(f"<Contents><Key>{esc(k)}</Key><LastModified>2026-12-01T02:00:00.000Z</LastModified>"
+                    f"<Size>{4096 + 977 * i}</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                    for i, k in enumerate(S3_KEYS))
+    return ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            f"<Name>{esc(bucket)}</Name><Prefix></Prefix><KeyCount>{len(S3_KEYS)}</KeyCount><MaxKeys>1000</MaxKeys>"
+            f"<IsTruncated>false</IsTruncated>{items}</ListBucketResult>")
+
+
+def tfstate(creds: dict, extra) -> str:
+    """Terraform-state shaped bait: the access keys are the visitor's cloud canary; extra = canary .env lines."""
+    outputs = {k.lower(): {"value": v, "type": "string", "sensitive": True} for k, v in extra}
+    return json.dumps({"version": 4, "terraform_version": "1.9.8", "serial": 42, "lineage": "decoy",
+                       "outputs": {"backup_access_key_id": {"value": creds["key_id"], "type": "string"},
+                                   "backup_secret_access_key": {"value": creds["secret"], "type": "string", "sensitive": True},
+                                   **outputs}, "resources": []}, indent=1) + "\n"

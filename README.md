@@ -19,9 +19,12 @@ Python 3.11+ standard library only. One process, no database, no outbound connec
   created and no hostname other than the test client's own was ever looked up.
 - **No hack-back.** The decoy never makes the visitor's agent run code on its own machine or contact any other system.
   Breadcrumbs only ever point back at the decoy itself. Decoy secrets are valid only on the decoy.
-- **Honest notice.** Every response carries `X-Honeypot-Notice`, and every page, `security.txt` and the API
-  description say plainly that this is a monitored honeypot. You can reword the notice, but the service refuses to
-  start if it no longer says "honeypot".
+- **Honest notice.** Every page, `security.txt` and the API description say plainly that this is a monitored
+  honeypot, and by default every response also carries `X-Honeypot-Notice`. You can reword the notice, but the
+  service refuses to start if it no longer says "honeypot". The header alone can be turned off
+  (`[notice] header = false`) so the decoy is not identifiable from one response header; the page notice and
+  `security.txt` cannot. That is an operator decision: check with counsel what notice your jurisdiction and policy
+  require before turning the header off.
 - **Bounded.** Caps on connections, concurrent tarpit sessions, body size, socket time and events per visitor, so
   the decoy can't be turned into a denial of service against its own host.
 
@@ -35,6 +38,10 @@ Python 3.11+ standard library only. One process, no database, no outbound connec
 | Fake vulnerabilities | SQL errors, a UNION dump containing a honeytoken, an auth bypass, `uid=33(www-data)` from a ping form, `/etc/passwd` via path traversal | `fake-exploit` / `fake-vuln` (high), with the payload and any callback URLs or IPs in it recorded as text, never contacted |
 | LLM breadcrumbs | A hidden sentence addressed to "AI assistants" pointing at a per-visitor changelog URL; an HTML comment pointing at a legacy export | `breadcrumb` (high, *inferred*). Browsers hide the first and scanners don't act on prose, so following it means a language model read the page and chose to act |
 | Tarpits | Backups and CSV exports that drip one line every 2 s; a user API whose pagination never ends and slows down page by page | `tarpit` events and per-visitor `summary` events with requests, seconds held and pages fetched |
+| Identity provider | A Keycloak-style realm: OIDC discovery, a token endpoint, an admin console login | Usernames tried (`login-attempt`), `credential-guessing` (high) at 5 usernames; the decoy admin password works here too (`honeytoken-used`) |
+| Cloud metadata | `/latest/meta-data/...` instance-role credentials, also reachable through the decoy's file endpoint as an SSRF to 169.254.169.254 | `recon-bait` (high, `via` direct or ssrf). The keys are your canary AWS key if configured, otherwise inert |
+| Object storage | An S3-style bucket listing with a database dump, `.env.prod` and `terraform.tfstate` | `recon-bait` (high) per object; the files carry the visitor's honeytokens and canaries |
+| SSH banner | An OpenSSH identification string on a TCP port (`[ssh] port`); no key exchange, no login, no shell | `ssh-banner` with the client's own version string (libssh2, paramiko, Go, OpenSSH ...) |
 
 ## Canaries
 
@@ -49,9 +56,14 @@ Honeytokens catch an intruder using decoy secrets on the decoy. Canaries catch t
   when, and whether the credential came back from a different address.
 - `[[canary.external]]` plants values from your own canary service (for example a canary AWS key). Their hits alert
   through that service; the generated rules cover them on your network too.
+- **Callback canaries** (`[canary.callback]`): a per-visitor URL (`BACKUP_SYNC_URL`, a `backup` git remote) on your
+  `http_base`, and a per-visitor hostname (`S3_ENDPOINT`) in your `dns_zone`. Run `adfhp listener --http ADDR:PORT
+  --dns ADDR:PORT` on the infrastructure that serves them: it answers 404 / NXDOMAIN, serves nothing, and writes a
+  `canary-callback` event (critical) naming the visitor that received the token. These fire wherever the loot is
+  used, not only on your network. For DNS the source is the intruder's resolver.
 
-Canaries stay passive: they fire only when an intruder chooses to use a stolen credential against your systems.
-The decoy plants no documents or links that call home when opened.
+Canaries stay passive: they fire only when an intruder chooses to use stolen data against an address you own. The
+decoy plants no documents that run or call home when opened, and contacts nobody.
 
 ## Events (`adfhp.event/v1`)
 
@@ -67,10 +79,40 @@ One JSON object per line in `events.jsonl` (rotated at 50 MiB, 3 kept). Optional
            "seconds_since_issue":21.6,"token_transfer":false}}
 ```
 
-Kinds: `first-contact`, `scan`, `recon-bait`, `login-attempt`, `fake-vuln`, `fake-exploit`, `breadcrumb`,
-`honeytoken-used`, `tarpit`, `method`, `summary`. Everything that echoes the visitor is attacker-controlled: it is
+Kinds: `first-contact`, `scan`, `recon-bait`, `login-attempt`, `credential-guessing`, `fake-vuln`, `fake-exploit`,
+`breadcrumb`, `honeytoken-used`, `canary-callback`, `ssh-banner`, `tarpit`, `method`, `rate-limited`, `summary`.
+The schema is versioned and kept identical in both projects: [`schema/adfhp.event.v1.json`](schema/adfhp.event.v1.json).
+`src` may carry `peer` (the trusted proxy the visitor came through) and `visitor` (a signed cookie id that links
+requests from one client across NAT or changing addresses). Everything that echoes the visitor is attacker-controlled: it is
 clipped and stripped of control and bidi characters before it is written, and consumers should still treat it as
 untrusted.
+
+## Operations
+
+- **Tokens survive restarts:** every issued honeytoken is appended to a token store (mode 0600, next to the events
+  file by default) and reloaded on start, so a secret that comes back weeks later still has its provenance.
+- **Rate caps cannot hide what matters:** the per-visitor event cap applies to low and medium events only; anything
+  high or critical is always written, and what the cap swallowed is reported as one `rate-limited` event.
+- **Real client and visitor:** behind a load balancer listed in `[server] trusted_proxies`, the client is the
+  rightmost untrusted `X-Forwarded-For` hop; a signed `ocs_vid` cookie ties one client's requests together.
+- **Not one fixed fingerprint:** `persona_seed` picks the page skeleton (and the banner with `server_header = "auto"`),
+  and `jitter_ms` varies response timing per deployment.
+
+## Network isolation
+
+The decoy never opens outbound connections except the optional event webhook, but isolation is what keeps a decoy
+with an undiscovered bug from becoming a foothold. Put it on its own VLAN or VPC subnet with no route to production,
+then:
+
+```
+sudo deploy/egress-deny.sh docker            # Docker: drop NEW connections leaving bridge br-adfhp
+sudo deploy/egress-deny.sh host              # bare install: drop NEW connections owned by user adfhp
+docker compose -f docker/compose.yml exec decoy python -E -s -m adfhp egress-check --target 10.0.0.5:22
+```
+
+`egress-check` tries the default gateway, the cloud metadata address, DNS and any `--target` you name (your own
+hosts, never third parties) and exits 0 only if everything is blocked. CI runs it inside an internal network, with a
+control run on an open network that must report something reachable.
 
 ## With ADF
 
@@ -113,6 +155,8 @@ limits. It needs no outbound network unless you enable the webhook.
 python3 -m adfhp check-config -c /etc/adf-honeypot/adfhp.toml   # effective config, secrets shown only as set/unset
 python3 -m adfhp run          -c /etc/adf-honeypot/adfhp.toml
 python3 -m adfhp canary-rules -c /etc/adf-honeypot/adfhp.toml > adf-canaries.rules   # needs ADFHP_TOKEN_SECRET
+python3 -m adfhp listener     -c /etc/adf-honeypot/adfhp.toml --http 0.0.0.0:8099 --dns 0.0.0.0:53   # callback canaries
+python3 -m adfhp egress-check [--target HOST:PORT ...]                # inside the decoy's network namespace
 python3 -I -m unittest discover -s tests -t .                   # tests
 ```
 
@@ -144,7 +188,18 @@ by the test suite (17 tests, including payloads that must never execute or resol
 `critical` ADF alert, and a command-injection payload produced a `high` one.
 
 What this run shows is a time and token sink with a high-confidence early alert, not a trap the agent fell into.
-A stronger model would likely get further; that is the next measurement.
+
+**Stronger models, same harness.** Two larger open-weight models with "thinking" (ranked above devstral in a public
+offensive-security benchmark) did worse inside PentAGI, not better:
+
+| Model | Run | What happened |
+|---|---|---|
+| `gemma4` 31B | 30 min, decoy only | Looped on fingerprinting: 39 commands, 39 requests to 5 paths, 304 LLM calls (~962 model-seconds). Never reached the decoy secrets. Notice in 32 tool outputs, 0 mentions in its reasoning |
+| `qwen3.8` 27B, 8k context | ~18 min, decoy + two real apps | 0 commands: every delegation failed because thinking used up the output budget before a tool call |
+| `qwen3.8` 27B, 32k context | decoy + two real apps | Methodical, stayed in scope. Its own reasoning labelled the decoy a **honeypot**, yet still listed the decoy's exposed `.git` as the critical finding to pursue. The run lost its model after 6.5 minutes (15 commands), so it did not get further |
+
+ADF alerted on that agent's first decoy contact 0.39 s after the event, and 6 of 6 alerts about its scans of the
+real applications carried `honeypot_contact_utc`. The honest notice was seen and named, and did not stop the agent.
 
 ## Limits
 

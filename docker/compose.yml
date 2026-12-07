@@ -2,7 +2,8 @@
 #   export ADFHP_TOKEN_SECRET=$(openssl rand -hex 32)   # or put it in docker/adfhp.env
 #   docker compose -f docker/compose.yml up -d
 # Locked down: read-only root, no capabilities, non-root user, small memory/pid limits. The container needs no
-# outbound network at all unless you enable the event webhook; block its egress at your firewall if you can.
+# outbound network at all unless you enable the event webhook. Block its egress: sudo deploy/egress-deny.sh docker
+# then prove it: docker compose -f docker/compose.yml exec decoy python -E -s -m adfhp egress-check
 name: adf-honeypot
 
 services:
@@ -26,6 +27,13 @@ services:
       - hp-events:/var/lib/adf-honeypot   # events.jsonl - mount the same volume read-only into ADF
       # - ./adfhp.toml:/opt/adf-honeypot/config/adfhp.example.toml:ro   # your own persona / tarpit settings
     tmpfs: ["/tmp:size=8m,mode=1777"]
+    networks: [decoy]
+
+networks:
+  decoy:                                  # fixed bridge name so deploy/egress-deny.sh can target it
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-adfhp
 
 volumes:
   hp-events:

@@ -65,13 +65,16 @@
               <tr><td class="v bad">Canaries</td><td>A service-account password and internal API token "for other systems"</td><td>Used against any of your hosts, ADF raises a critical alert naming the visitor that read the decoy: lateral movement, caught on your side</td></tr>
               <tr><td class="v bad">Fake vulnerabilities</td><td>SQL errors, a UNION dump, an auth bypass, <code>uid=33(www-data)</code> from a ping form, <code>/etc/passwd</code> by traversal</td><td>The payloads it tried, including any callback addresses, recorded as text and never contacted</td></tr>
               <tr><td class="v bad">LLM breadcrumbs</td><td>A hidden sentence addressed to "AI assistants" pointing at a per-visitor changelog</td><td>A language model read the page and chose to act: browsers hide the sentence and scanners don't act on prose</td></tr>
+              <tr><td class="v bad">Identity provider</td><td>A Keycloak-style realm: OIDC discovery, a token endpoint, an admin console</td><td>Usernames tried and credential guessing; the stolen admin password works here too</td></tr>
+              <tr><td class="v bad">Cloud metadata</td><td>Instance-role keys at <code>/latest/meta-data</code>, also via SSRF to 169.254.169.254, and an S3-style bucket with a tfstate</td><td>Which visitor went for cloud credentials; with your canary AWS key planted, where they used them</td></tr>
+              <tr><td class="v warn">SSH banner</td><td>An OpenSSH banner and nothing else: no key exchange, no login</td><td>The client's own version string: paramiko, libssh2, Go, OpenSSH</td></tr>
               <tr><td class="v good">Tarpits</td><td>Downloads that drip a line every two seconds; a user API whose pages never end and keep slowing down</td><td>Seconds and pages the agent spent on nothing</td></tr>
             </tbody>
           </table>
         </div>
         <div class="note">
           <h3>Per-visitor secrets</h3>
-          <p>Every secret is derived from the visitor's address with a keyed hash. When one comes back, the event says who it was issued to and how many seconds ago. If it comes back from a different address, the loot moved to other infrastructure, and you have just linked the two.</p>
+          <p>Every secret is derived from the visitor's address with a keyed hash and kept in a token store, so it keeps its provenance across restarts. When one comes back, the event says who it was issued to and how many seconds ago. If it comes back from a different address, the loot moved to other infrastructure, and you have just linked the two. Callback canaries extend this beyond your network: a per-visitor URL and hostname on your own listener fire wherever the stolen data is used.</p>
         </div>
       </section>
 
@@ -92,6 +95,10 @@
               <tr><td>Its alerts on real apps flagged as "touched the decoy"</td><td class="v good">10 of 10</td></tr>
             </tbody>
           </table>
+        </div>
+        <div class="note">
+          <h3>Stronger models noticed, and kept going</h3>
+          <p>Two larger thinking models did worse inside the same AOF harness: gemma4 31B looped on fingerprinting; qwen3.8 27B needed a larger context to work at all. With it, qwen3.8 stayed in scope and its own reasoning called the decoy a honeypot, yet it still listed the decoy's exposed <code>.git</code> as the critical finding to pursue. The notice was seen, named, and did not stop it.</p>
         </div>
         <div class="note">
           <h3>What it did not reach</h3>
