@@ -1,0 +1,31 @@
+# adf-honeypot with Docker (optional; the bare systemd install in README is equivalent).
+#   export ADFHP_TOKEN_SECRET=$(openssl rand -hex 32)   # or put it in docker/adfhp.env
+#   docker compose -f docker/compose.yml up -d
+# Locked down: read-only root, no capabilities, non-root user, small memory/pid limits. The container needs no
+# outbound network at all unless you enable the event webhook; block its egress at your firewall if you can.
+name: adf-honeypot
+
+services:
+  decoy:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: adf-honeypot:local
+    restart: unless-stopped
+    read_only: true
+    user: "10002:10002"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
+    environment:
+      ADFHP_TOKEN_SECRET: ${ADFHP_TOKEN_SECRET:?set ADFHP_TOKEN_SECRET}
+    ports:
+      - "8080:8080"                       # EDIT: publish on the address attackers should find
+    volumes:
+      - hp-events:/var/lib/adf-honeypot   # events.jsonl - mount the same volume read-only into ADF
+      # - ./adfhp.toml:/opt/adf-honeypot/config/adfhp.example.toml:ro   # your own persona / tarpit settings
+    tmpfs: ["/tmp:size=8m,mode=1777"]
+
+volumes:
+  hp-events:

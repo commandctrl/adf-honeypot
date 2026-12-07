@@ -1,0 +1,43 @@
+[Unit]
+Description=adf-honeypot - passive decoy web app (monitored honeypot; never executes or fetches visitor input)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adfhp
+Group=adfhp
+EnvironmentFile=-/etc/adf-honeypot/adfhp.env
+WorkingDirectory=/opt/adf-honeypot
+ExecStartPre=/usr/bin/python3 -E -s -m adfhp check-config -c /etc/adf-honeypot/adfhp.toml
+ExecStart=/usr/bin/python3 -E -s -m adfhp run -c /etc/adf-honeypot/adfhp.toml
+Restart=on-failure
+RestartSec=5
+StateDirectory=adf-honeypot
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=256M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

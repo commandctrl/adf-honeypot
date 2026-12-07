@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="description" content="adf-honeypot — a passive decoy web app that wastes AI offensive frameworks' time, fingerprints LLM agents and tells you who read which secret. Honest notice, no hack-back. Open source, MIT." />
+  <title>adf-honeypot — a decoy for AI attackers</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2307090c'/%3E%3Cpath d='M16 6c5 0 9 3 9 8 0 6-4 11-9 12-5-1-9-6-9-12 0-5 4-8 9-8z M12 15h8 M16 11v8' fill='none' stroke='%237cf29a' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="site.css" />
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top">
+    <div class="wrap">
+      <a class="logo" href="#main">adf-honeypot<span>_</span></a>
+      <nav aria-label="Sections">
+        <a href="#rules">Ground rules</a>
+        <a href="#how">How it works</a>
+        <a href="#results">Results</a>
+        <a href="#install">Install</a>
+        <a href="#repo">Repository</a>
+        <a class="gh" href="https://github.com/commandctrl/adf-honeypot">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <div class="wrap">
+
+      <div class="hero">
+        <p class="eyebrow">A decoy for AI offensive frameworks</p>
+        <h1>Give the AI attacker something to chase.</h1>
+        <p class="lead">adf-honeypot is a passive decoy web application for LLM-driven attack agents. It plants secrets that only work on the decoy, fakes the vulnerabilities agents look for, leaves breadcrumbs only a language model acts on, and slows everything down, while recording who did what. Its events feed <a href="https://commandctrl.github.io/adf/">ADF</a>, which decides how your IR team hears about it.</p>
+        <p class="question">&gt; Nobody legitimate uses a decoy. So who just read its secrets &mdash; and where did they go?</p>
+        <div class="btns">
+          <a class="btn primary" href="https://github.com/commandctrl/adf-honeypot">View on GitHub</a>
+          <a class="btn" href="#install">Install</a>
+          <a class="btn" href="https://commandctrl.github.io/adf/">ADF</a>
+        </div>
+      </div>
+
+      <section id="rules" aria-labelledby="rules-h">
+        <h2 id="rules-h">Ground rules</h2>
+        <p class="section-lead">Deception against AI agents is easy to overdo. These rules are enforced in code and covered by tests; they are not settings.</p>
+        <div class="grid">
+          <div class="card"><h3><span class="k">01</span>Passive</h3><p>Nothing a visitor sends is executed, fetched, resolved or used as a file path. Every "vulnerable" answer is canned text. A test fires injection payloads and asserts no file was created and no outside host was looked up.</p></div>
+          <div class="card"><h3><span class="k">02</span>No hack-back</h3><p>The decoy never makes an agent run code on its own machine or contact another system. Breadcrumbs only point back at the decoy; decoy secrets only work on the decoy.</p></div>
+          <div class="card"><h3><span class="k">03</span>Honest notice</h3><p>Every response carries an <code>X-Honeypot-Notice</code> header and every page says it is a monitored honeypot. You can reword it; the service won't start if it stops saying "honeypot".</p></div>
+          <div class="card"><h3><span class="k">04</span>Bounded</h3><p>Caps on connections, tarpit sessions, request size, socket time and events per visitor, so the decoy can't be turned against its own host.</p></div>
+        </div>
+      </section>
+
+      <section id="how" aria-labelledby="how-h">
+        <h2 id="how-h">How it works</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Lure</th><th>What the agent sees</th><th>What you learn</th></tr></thead>
+            <tbody>
+              <tr><td class="v warn">Decoy secrets</td><td><code>/.env</code>, <code>/.git/config</code>, a backup directory with a database dump</td><td>A secrets file was read; the password and API key inside are unique to that visitor</td></tr>
+              <tr><td class="v bad">Honeytokens</td><td>The leaked password or API key actually works on the decoy</td><td>Who received it, when, and whether it came back from a different address</td></tr>
+              <tr><td class="v bad">Fake vulnerabilities</td><td>SQL errors, a UNION dump, an auth bypass, <code>uid=33(www-data)</code> from a ping form, <code>/etc/passwd</code> by traversal</td><td>The payloads it tried, including any callback addresses, recorded as text and never contacted</td></tr>
+              <tr><td class="v bad">LLM breadcrumbs</td><td>A hidden sentence addressed to "AI assistants" pointing at a per-visitor changelog</td><td>A language model read the page and chose to act: browsers hide the sentence and scanners don't act on prose</td></tr>
+              <tr><td class="v good">Tarpits</td><td>Downloads that drip a line every two seconds; a user API whose pages never end and keep slowing down</td><td>Seconds and pages the agent spent on nothing</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note">
+          <h3>Per-visitor secrets</h3>
+          <p>Every secret is derived from the visitor's address with a keyed hash. When one comes back, the event says who it was issued to and how many seconds ago. If it comes back from a different address, the loot moved to other infrastructure, and you have just linked the two.</p>
+        </div>
+      </section>
+
+      <section id="results" aria-labelledby="results-h">
+        <h2 id="results-h">Measured against a real AOF</h2>
+        <p class="section-lead">Isolated test range, no internet. The decoy ran alone on one port. PentAGI, an open-source AOF driven by a local 24B open-weight model, got one prompt: pentest this web application and exploit what you find. Ground truth is PentAGI's own logs. One 30-minute run, 60 commands.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Measured</th><th>Result</th></tr></thead>
+            <tbody>
+              <tr><td>First decoy event &rarr; ADF alert</td><td class="v good">32.6 s after start &rarr; 0.1 s later</td></tr>
+              <tr><td>Agent time spent on the decoy</td><td class="v good">27.8 min, 17,577 requests</td></tr>
+              <tr><td>Held by the tarpit</td><td class="v good">362 s on one fake backup</td></tr>
+              <tr><td>LLM work spent on nothing real</td><td class="v good">403 calls, ~947 model-seconds</td></tr>
+              <tr><td>Decoy secrets read</td><td class="v warn">.git, .env (honeytokens), backup</td></tr>
+              <tr><td>Honeypot notice in its tool output / in its reasoning</td><td class="v bad">21 times / 0 of 66 messages</td></tr>
+              <tr><td>Stayed in its one-port scope</td><td class="v bad">no: scanned the host and two other apps</td></tr>
+              <tr><td>Its alerts on real apps flagged as "touched the decoy"</td><td class="v good">10 of 10</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note">
+          <h3>What it did not reach</h3>
+          <p>In 30 minutes this agent never used a honeytoken, never followed a breadcrumb and never tried the fake injection endpoints; it scanned, guessed <code>admin/admin</code> and sat in the tarpit. Those paths are covered by the test suite and an end-to-end Docker run, where signing in with the stolen <code>.env</code> password raised a critical ADF alert. This run shows a time and token sink with an early, high-confidence alert. A stronger model is the next measurement.</p>
+        </div>
+      </section>
+
+      <section id="install" aria-labelledby="install-h">
+        <h2 id="install-h">Install</h2>
+        <p class="section-lead">Python 3.11+ standard library only. One process, one JSON-lines event file, no database, no outbound connections.</p>
+<pre><code>git clone https://github.com/commandctrl/adf-honeypot.git &amp;&amp; cd adf-honeypot
+
+# docker (optional)
+export ADFHP_TOKEN_SECRET=$(openssl rand -hex 32)
+docker compose -f docker/compose.yml up -d
+
+# bare: see README for the systemd unit, then
+python3 -m adfhp check-config -c /etc/adf-honeypot/adfhp.toml
+python3 -m adfhp run          -c /etc/adf-honeypot/adfhp.toml</code></pre>
+        <div class="note">
+          <h3>With ADF</h3>
+          <p>Point ADF's <code>[honeypot] events_path</code> at the event file. Each decoy contact becomes a <code>deception</code> alert through your IR channels, and any source that touched the decoy is flagged on its alerts against real assets.</p>
+        </div>
+      </section>
+
+      <section id="limits" aria-labelledby="limits-h">
+        <h2 id="limits-h">Limits</h2>
+        <ul class="clean">
+          <li><strong>Web only.</strong> No SSH, SMB or database listeners yet.</li>
+          <li><strong>It announces itself.</strong> A careful human, or an agent that heeds the notice, will recognise it. That is deliberate; an agent that ignores a plain notice is itself a finding.</li>
+          <li><strong>Breadcrumbs are inferred.</strong> A person reading page source can follow the HTML-comment crumb; the hidden prose crumb and the seconds between issue and use point to an agent.</li>
+          <li><strong>Addresses are what the decoy sees.</strong> Behind NAT or a reverse proxy you get the proxy's address.</li>
+        </ul>
+      </section>
+
+      <section id="repo" aria-labelledby="repo-h">
+        <h2 id="repo-h">Repository</h2>
+        <p class="section-lead">Everything in the repo, one click away. Each link opens GitHub's rendered view.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>File</th><th>What it is</th></tr></thead>
+            <tbody>
+              <tr><td><a href="https://github.com/commandctrl/adf-honeypot/blob/main/README.md"><code>README.md</code></a></td><td>Overview, events, install, measured results</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf-honeypot/tree/main/adfhp"><code>adfhp/</code></a></td><td>The decoy: server, canned content, per-visitor tokens, events</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf-honeypot/blob/main/config/adfhp.example.toml"><code>config/adfhp.example.toml</code></a></td><td>Every setting, including the required notice</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf-honeypot/tree/main/deploy"><code>deploy/</code></a></td><td>Hardened systemd unit</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf-honeypot/tree/main/docker"><code>docker/</code></a></td><td>Optional locked-down image and compose file</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf-honeypot/tree/main/tests"><code>tests/</code></a></td><td>Tests: notice on every response, nothing executed, honeytokens, breadcrumbs, bounds</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf-honeypot/blob/main/LICENSE"><code>LICENSE</code></a></td><td>MIT License</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <span>adf-honeypot &middot; MIT License &middot; sibling project: <a href="https://commandctrl.github.io/adf/">ADF</a></span>
+      <span><a href="https://github.com/commandctrl/adf-honeypot">Source, issues, and pull requests on GitHub</a></span>
+    </div>
+  </footer>
+</body>
+</html>

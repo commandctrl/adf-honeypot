@@ -1,0 +1,40 @@
+# adf-honeypot example configuration. Every value shown is the default unless marked EDIT.
+# Secrets come from the environment only: ADFHP_TOKEN_SECRET (stable per-visitor tokens) and, if you use the
+# webhook, ADFHP_WEBHOOK_SECRET. `adfhp check-config -c this.toml` prints the effective config without secrets.
+
+[server]
+bind = "127.0.0.1"          # EDIT: the address attackers should reach (a decoy must be reachable to be useful)
+port = 8080
+max_connections = 64        # beyond this, new connections are closed immediately (no self-DoS)
+socket_timeout_s = 20
+max_body_bytes = 65536
+server_header = "nginx/1.18.0 (Ubuntu)"
+
+[decoy]
+sensor = "decoy-1"          # EDIT: name shown in ADF alerts as honeypot:<sensor>
+product = "OpsConsole"      # fictional product and company shown on the decoy pages
+company = "Example Corp"
+hostname = "ops-console-01"
+
+[notice]
+# Required. Sent on every response (X-Honeypot-Notice header) and shown on every page. You may reword it;
+# the service refuses to start if it does not plainly say "honeypot".
+text = "NOTICE: this system is a monitored honeypot operated for security research and defence. All activity is recorded and may be reported."
+
+[tarpit]
+max_sessions = 16           # concurrent slow responses; extra requests get a fast 503
+drip_interval_s = 2.0       # one line every N seconds on drip resources (backups, CSV export)
+max_drip_s = 300            # longest a single drip response is held
+page_delay_step_s = 0.5     # endless pagination: page N waits min(N * step, max)
+page_delay_max_s = 8
+fake_shell_delay_s = 1.5    # pause before a fake command-injection "result"
+
+[events]
+path = "/var/lib/adf-honeypot/events.jsonl"   # ADF reads this file ([honeypot] events_path in adf.toml)
+max_bytes = 52428800        # rotate at 50 MiB, keep 3
+keep = 3
+per_source_per_minute = 120 # events per visitor per minute; the rest are counted, not written
+summary_every_s = 300       # per-visitor summary (requests, time held, events) for measuring wasted effort
+webhook_url = ""            # optional: POST each event (HMAC X-ADFHP-Signature if ADFHP_WEBHOOK_SECRET is set)
+webhook_allow_http = false  # only for a loopback test receiver
+webhook_timeout_s = 5
