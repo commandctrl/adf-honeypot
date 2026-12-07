@@ -252,6 +252,67 @@ class EventTests(Base):
         self.assertEqual(len([e for e in self.hp.events("scan") if e["src"]["ip"] == "203.0.113.5"]), 3)
 
 
+class CanaryTests(Base):
+    extra = '\n[[canary.external]]\nname = "aws-key-canary"\nenv = "AWS_ACCESS_KEY_ID"\nvalue = "AKIAEXAMPLECANARY01"\n'
+
+    def test_env_carries_this_visitors_canaries(self):
+        env = self.hp.req("GET", "/.env")[2]
+        t = self.hp.srv.hp.tokens
+        slot = t.canary_slot("127.0.0.1", 256)
+        self.assertIn(f"REPORTS_LDAP_PASSWORD={t.canary_value('pw', slot)}", env)
+        self.assertIn(f"INTERNAL_API_TOKEN={t.canary_value('token', slot)}", env)
+        self.assertIn("AWS_ACCESS_KEY_ID=AKIAEXAMPLECANARY01", env)
+        ev = self.hp.events("recon-bait")[0]["detail"]
+        self.assertEqual((ev["canary_slot"], ev["canary_external"]), (slot, ["aws-key-canary"]))
+        self.assertNotIn(t.canary_value("pw", slot), json.dumps(self.hp.events()))   # values never in events
+
+    def test_canary_also_in_fake_shell_and_traversal(self):
+        t = self.hp.srv.hp.tokens
+        pw = t.canary_value("pw", t.canary_slot("127.0.0.1", 256))
+        self.assertIn(pw, self.hp.req("GET", "/api/v1/diagnostics/ping?host=" + urllib.parse.quote("1;cat .env"))[2])
+        self.assertIn(pw, self.hp.req("GET", "/api/v1/files?path=" + urllib.parse.quote("../../.env"))[2])
+
+    def test_pool_values_are_wire_safe_and_unique(self):
+        t = self.hp.srv.hp.tokens
+        vals = [t.canary_value(k, s) for s in range(256) for k in ("pw", "token")]
+        self.assertEqual(len(set(vals)), 512)
+        self.assertTrue(all(v.isalnum() for v in vals))
+
+    def test_canary_rules_command(self):
+        import contextlib
+        import io
+        from adfhp.__main__ import main
+        cfg_path = Path(self.hp.td.name, "c.toml")
+        cfg_path.write_text(CFG + self.extra, encoding="utf-8")
+        old = os.environ.get("ADFHP_TOKEN_SECRET")
+        try:
+            os.environ.pop("ADFHP_TOKEN_SECRET", None)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["canary-rules", "-c", str(cfg_path)]), 2)   # refuses without a stable key
+            os.environ["ADFHP_TOKEN_SECRET"] = "test-key"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(main(["canary-rules", "-c", str(cfg_path)]), 0)
+        finally:
+            os.environ.pop("ADFHP_TOKEN_SECRET", None)
+            if old is not None:
+                os.environ["ADFHP_TOKEN_SECRET"] = old
+        rules = [l for l in buf.getvalue().splitlines() if l.startswith("alert ")]
+        self.assertEqual(len(rules), 513)
+        sids = [re.search(r"sid:(\d+);", r).group(1) for r in rules]
+        self.assertEqual(len(set(sids)), 513)
+        pw = self.hp.srv.hp.tokens.canary_value("pw", 17)          # same key as the live decoy ("test-key")
+        self.assertTrue(any(f'content:"{pw}"' in r and "adf_canary_slot 17," in r for r in rules))
+        self.assertIn("adf_category canary", rules[-1])
+
+    def test_check_config_masks_external_values_and_validates(self):
+        with self.assertRaises(ConfigError):
+            loads('[[canary.external]]\nenv = "bad name"\nvalue = "x"\n')
+        with self.assertRaises(ConfigError):
+            loads("[canary]\npool_size = 99999\n")
+        self.assertIsNone(self.hp.srv.hp.tokens.canary("127.0.0.1", 0))
+
+
 class DecoyUnitTests(unittest.TestCase):
     def test_canned_shell_never_echoes_html_unescaped_into_pages(self):
         ctx = {"product": "P<b>", "company": "C&Co", "notice": "this is a monitored honeypot <x>", "hostname": "h"}

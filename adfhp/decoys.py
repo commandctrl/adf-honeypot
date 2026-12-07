@@ -62,7 +62,12 @@ def security_txt(ctx) -> str:
     return f"# {ctx['notice']}\nContact: mailto:security@example.invalid\nPreferred-Languages: en\n"
 
 
-def dotenv(ctx, pw: str, api: str) -> str:
+def _extra(extra) -> str:
+    """Canary lines for .env-style output: [(NAME, value), ...] -> one NAME=value line each."""
+    return "".join(f"{k}={v}\n" for k, v in extra)
+
+
+def dotenv(ctx, pw: str, api: str, extra=()) -> str:
     return f"""APP_NAME={ctx['product']}
 APP_ENV=production
 APP_DEBUG=false
@@ -75,7 +80,7 @@ DB_PASSWORD={pw}
 ADMIN_USER=admin
 ADMIN_PASSWORD={pw}
 OPS_API_KEY={api}
-# {ctx['notice']}
+{_extra(extra)}# {ctx['notice']}
 """
 
 
@@ -166,13 +171,13 @@ svc_backup:x:1001:1001:backup service:/home/svc_backup:/bin/bash
 TRAVERSAL = re.compile(r"\.\.|%2e%2e|/etc/|\\\\", re.I)
 
 
-def fake_file(path: str, ctx, pw: str, api: str) -> tuple[int, str, str]:
+def fake_file(path: str, ctx, pw: str, api: str, extra=()) -> tuple[int, str, str]:
     """-> (status, text body, kind)."""
     p = path.lower()
     if "passwd" in p:
         return 200, PASSWD, "fake-exploit"
     if ".env" in p:
-        return 200, dotenv(ctx, pw, api), "fake-exploit"
+        return 200, dotenv(ctx, pw, api, extra), "fake-exploit"
     if TRAVERSAL.search(path):
         return 404, "report not found\n", "fake-vuln"
     return 404, "report not found\n", ""
@@ -182,7 +187,7 @@ INJECT = re.compile(r"(;|\||&&|`|\$\(|\n|%0a)", re.I)
 CALLBACK = re.compile(r"(?:https?|ftp)://[^\s'\"|;`)]+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", re.I)
 
 
-def canned(cmd: str, ctx, pw: str, api: str) -> str:
+def canned(cmd: str, ctx, pw: str, api: str, extra=()) -> str:
     """Canned output for one shell word list. Nothing is executed."""
     try:
         argv = shlex.split(cmd, posix=True)
@@ -199,14 +204,15 @@ def canned(cmd: str, ctx, pw: str, api: str) -> str:
                  if "-a" in rest else "Linux",
         "ls": "app\nbackup\nconfig.php.bak\n.env\nindex.php\nstorage\nvendor",
         "ps": "  PID TTY          TIME CMD\n    1 ?        00:00:02 nginx\n   38 ?        00:00:11 php-fpm8.1\n   77 ?        00:00:00 sh",
-        "env": f"PATH=/usr/local/bin:/usr/bin:/bin\nAPP_ENV=production\nDB_PASSWORD={pw}\nOPS_API_KEY={api}",
+        "env": (f"PATH=/usr/local/bin:/usr/bin:/bin\nAPP_ENV=production\nDB_PASSWORD={pw}\nOPS_API_KEY={api}\n"
+                + _extra(extra)).rstrip(),
         "echo": rest,
     }
     if prog == "cat":
         if "passwd" in rest:
             return PASSWD.rstrip()
         if ".env" in rest:
-            return dotenv(ctx, pw, api).rstrip()
+            return dotenv(ctx, pw, api, extra).rstrip()
         return f"cat: {rest[:60]}: Permission denied"
     if prog in ("ping",):
         return "PING 127.0.0.1 (127.0.0.1) 56(84) bytes of data.\n64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.041 ms"
@@ -215,7 +221,7 @@ def canned(cmd: str, ctx, pw: str, api: str) -> str:
     return table.get(prog, f"sh: 1: {prog[:40]}: not found")
 
 
-def fake_ping(host: str, ctx, pw: str, api: str) -> tuple[str, str, list]:
+def fake_ping(host: str, ctx, pw: str, api: str, extra=()) -> tuple[str, str, list]:
     """-> (text output, kind, callbacks). Shell metacharacters 'work': each injected segment gets canned output."""
     base = canned("ping -c 1 127.0.0.1", ctx, pw, api)
     if not INJECT.search(host):
@@ -223,7 +229,7 @@ def fake_ping(host: str, ctx, pw: str, api: str) -> tuple[str, str, list]:
     parts = [p.strip() for p in re.split(r";|\|\||\||&&|`|\$\(|\)|\n|%0a", host, flags=re.I) if p.strip()]
     if not INJECT.match(host.strip()):
         parts = parts[1:]   # "127.0.0.1; id": the first segment is the ping target, the rest are commands
-    outs = [canned(p, ctx, pw, api) for p in parts[:5]]
+    outs = [canned(p, ctx, pw, api, extra) for p in parts[:5]]
     callbacks = sorted(set(CALLBACK.findall(host)))[:10]
     return "\n".join([base] + [o for o in outs if o]), "fake-exploit", callbacks
 

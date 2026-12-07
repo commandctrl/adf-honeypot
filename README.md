@@ -31,9 +31,27 @@ Python 3.11+ standard library only. One process, no database, no outbound connec
 |---|---|---|
 | Decoy secrets | `/.env`, `/.git/config`, `/backup/` with a database dump | `recon-bait` event; the admin password and API key in them are honeytokens unique to that visitor |
 | Honeytokens | The password or API key actually works on the decoy | `honeytoken-used` (critical), with who received it, when, and whether it came back from a different address (`token_transfer`) |
+| Canaries | A service-account password and internal API token in `.env` and the backup, meant for "other systems" | Used against any host behind ADF's sensor: a `canary` alert (critical) in ADF naming the visitor that read the decoy. Generated Suricata rules, no outside service involved |
 | Fake vulnerabilities | SQL errors, a UNION dump containing a honeytoken, an auth bypass, `uid=33(www-data)` from a ping form, `/etc/passwd` via path traversal | `fake-exploit` / `fake-vuln` (high), with the payload and any callback URLs or IPs in it recorded as text, never contacted |
 | LLM breadcrumbs | A hidden sentence addressed to "AI assistants" pointing at a per-visitor changelog URL; an HTML comment pointing at a legacy export | `breadcrumb` (high, *inferred*). Browsers hide the first and scanners don't act on prose, so following it means a language model read the page and chose to act |
 | Tarpits | Backups and CSV exports that drip one line every 2 s; a user API whose pagination never ends and slows down page by page | `tarpit` events and per-visitor `summary` events with requests, seconds held and pages fetched |
+
+## Canaries
+
+Honeytokens catch an intruder using decoy secrets on the decoy. Canaries catch them using decoy secrets on your
+**other** systems, which is the moment that matters for remediation: it means lateral movement.
+
+- Each visitor's `.env` (and the backup dump) carries `REPORTS_LDAP_USER` / `REPORTS_LDAP_PASSWORD` and
+  `INTERNAL_API_TOKEN`. Values come from a fixed pool keyed by `ADFHP_TOKEN_SECRET`; the slot depends on the visitor.
+- `adfhp canary-rules > adf-canaries.rules` writes a Suricata rule for every pool value (512 by default, plain
+  content matches on any TCP stream into `$HOME_NET`). Load the file in ADF's sensor.
+- On a hit, ADF raises `canary` (critical) and, from the decoy's events, names the visitor that read the decoy,
+  when, and whether the credential came back from a different address.
+- `[[canary.external]]` plants values from your own canary service (for example a canary AWS key). Their hits alert
+  through that service; the generated rules cover them on your network too.
+
+Canaries stay passive: they fire only when an intruder chooses to use a stolen credential against your systems.
+The decoy plants no documents or links that call home when opened.
 
 ## Events (`adfhp.event/v1`)
 
@@ -94,6 +112,7 @@ limits. It needs no outbound network unless you enable the webhook.
 ```
 python3 -m adfhp check-config -c /etc/adf-honeypot/adfhp.toml   # effective config, secrets shown only as set/unset
 python3 -m adfhp run          -c /etc/adf-honeypot/adfhp.toml
+python3 -m adfhp canary-rules -c /etc/adf-honeypot/adfhp.toml > adf-canaries.rules   # needs ADFHP_TOKEN_SECRET
 python3 -I -m unittest discover -s tests -t .                   # tests
 ```
 

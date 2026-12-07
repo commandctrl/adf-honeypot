@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import tomllib
+
+ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{1,60}$")
 
 DEFAULT_NOTICE = ("NOTICE: this system is a monitored honeypot operated for security research and defence. "
                   "All activity is recorded and may be reported.")
@@ -19,6 +22,8 @@ DEFAULTS = {
     "notice": {"text": DEFAULT_NOTICE},
     "tarpit": {"max_sessions": 16, "drip_interval_s": 2.0, "max_drip_s": 300.0, "page_delay_step_s": 0.5,
                "page_delay_max_s": 8.0, "fake_shell_delay_s": 1.5},
+    # canaries: decoy credentials meant to be caught when used against OTHER systems (see tokens.py, canary-rules)
+    "canary": {"pool_size": 256, "external": []},
     "events": {"path": "/var/lib/adf-honeypot/events.jsonl", "max_bytes": 50 * 1024 * 1024, "keep": 3,
                "per_source_per_minute": 120, "summary_every_s": 300.0,
                "webhook_url": "", "webhook_allow_http": False, "webhook_timeout_s": 5.0},
@@ -43,6 +48,18 @@ def normalize(cfg: dict) -> dict:
     port = cfg["server"]["port"]
     if not isinstance(port, int) or not 0 <= port <= 65535:
         raise ConfigError("[server] port must be 0-65535")
+    pool = cfg["canary"]["pool_size"]
+    if not isinstance(pool, int) or not 0 <= pool <= 4096:
+        raise ConfigError("[canary] pool_size must be 0-4096 (0 disables canaries)")
+    ext = cfg["canary"]["external"]
+    if not isinstance(ext, list):
+        raise ConfigError("[[canary.external]] must be a list of tables")
+    for c in ext:
+        # operator-supplied canaries (e.g. a canary-service AWS key): planted verbatim in the decoy's .env
+        if not (isinstance(c, dict) and ENV_NAME.match(str(c.get("env", ""))) and isinstance(c.get("value"), str)
+                and c["value"] and len(c["value"]) <= 500 and not set(c["value"]) & {"\n", "\r", "\x00"}):
+            raise ConfigError("each [[canary.external]] needs env = \"NAME_LIKE_THIS\" and a one-line value (<= 500 chars)")
+        c.setdefault("name", c["env"])
     return cfg
 
 

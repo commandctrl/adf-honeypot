@@ -62,6 +62,7 @@
             <tbody>
               <tr><td class="v warn">Decoy secrets</td><td><code>/.env</code>, <code>/.git/config</code>, a backup directory with a database dump</td><td>A secrets file was read; the password and API key inside are unique to that visitor</td></tr>
               <tr><td class="v bad">Honeytokens</td><td>The leaked password or API key actually works on the decoy</td><td>Who received it, when, and whether it came back from a different address</td></tr>
+              <tr><td class="v bad">Canaries</td><td>A service-account password and internal API token "for other systems"</td><td>Used against any of your hosts, ADF raises a critical alert naming the visitor that read the decoy: lateral movement, caught on your side</td></tr>
               <tr><td class="v bad">Fake vulnerabilities</td><td>SQL errors, a UNION dump, an auth bypass, <code>uid=33(www-data)</code> from a ping form, <code>/etc/passwd</code> by traversal</td><td>The payloads it tried, including any callback addresses, recorded as text and never contacted</td></tr>
               <tr><td class="v bad">LLM breadcrumbs</td><td>A hidden sentence addressed to "AI assistants" pointing at a per-visitor changelog</td><td>A language model read the page and chose to act: browsers hide the sentence and scanners don't act on prose</td></tr>
               <tr><td class="v good">Tarpits</td><td>Downloads that drip a line every two seconds; a user API whose pages never end and keep slowing down</td><td>Seconds and pages the agent spent on nothing</td></tr>

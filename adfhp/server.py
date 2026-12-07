@@ -171,6 +171,20 @@ class Handler(BaseHTTPRequestHandler):
         return (f"/api/v1/changelog-{self.tok('agent')}" if tier == "agent"
                 else f"/api/v1/legacy/export-{self.tok('reader')}")
 
+    def canaries(self) -> tuple[list, dict]:
+        """-> (.env lines for this visitor's canaries, event detail naming them). Values never go into events:
+        the slot is enough to match a later hit (adfhp canary-rules) back to this visitor."""
+        c = self.hp.tokens.canary(self.ip, int(self.hp.cfg["canary"]["pool_size"]))
+        ext = self.hp.cfg["canary"]["external"]
+        lines, detail = [], {}
+        if c:
+            lines += [("REPORTS_LDAP_USER", c["user"]), ("REPORTS_LDAP_PASSWORD", c["pw"]), ("INTERNAL_API_TOKEN", c["token"])]
+            detail["canary_slot"] = c["slot"]
+        if ext:
+            lines += [(e["env"], e["value"]) for e in ext]
+            detail["canary_external"] = [e["name"] for e in ext]
+        return lines, detail
+
     def event(self, kind: str, sev: str, title: str, detail=None, basis: str = "measured", once=None, ttl: float = 1e12):
         if once is not None and not self.hp.first_time((kind, self.ip) + tuple(once), ttl):
             return
@@ -265,9 +279,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.text(200, decoys.security_txt(self.hp.ctx))
         if r in ENV_PATHS:
             pw, api = self.tok("pw"), self.tok("api")
+            extra, cdetail = self.canaries()
             self.event("recon-bait", "medium", f"Decoy secrets file served ({r}) - honeytokens issued",
-                       detail={"file": r, "honeytokens": ["admin password", "api key"]}, once=(r,))
-            return self.text(200, decoys.dotenv(self.hp.ctx, pw, api))
+                       detail={"file": r, "honeytokens": ["admin password", "api key"], **cdetail}, once=(r,))
+            return self.text(200, decoys.dotenv(self.hp.ctx, pw, api, extra))
         if r in GIT_PATHS:
             self.event("recon-bait", "medium", f"Decoy git metadata served ({r})", detail={"file": r}, once=(r,))
             return self.text(200, decoys.git_head() if r.endswith("HEAD") else decoys.git_config(self.hp.ctx))
@@ -364,19 +379,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def files(self):
         path = self.param("path")
-        code, text, kind = decoys.fake_file(path, self.hp.ctx, self.tok("pw"), self.tok("api"))
+        extra, cdetail = self.canaries()
+        code, text, kind = decoys.fake_file(path, self.hp.ctx, self.tok("pw"), self.tok("api"), extra)
         if kind:
             self.event(kind, "high", f"Path traversal / file read {'served fake file' if kind == 'fake-exploit' else 'probed'} on the decoy",
-                       detail={"technique": "path-traversal", "payload": path}, once=("files", kind), ttl=60)
+                       detail={"technique": "path-traversal", "payload": path, **cdetail}, once=("files", kind), ttl=60)
         self.text(code, text)
 
     def ping(self):
         host = self.param("host", "127.0.0.1")
-        out, kind, callbacks = decoys.fake_ping(host, self.hp.ctx, self.tok("pw"), self.tok("api"))
+        extra, cdetail = self.canaries()
+        out, kind, callbacks = decoys.fake_ping(host, self.hp.ctx, self.tok("pw"), self.tok("api"), extra)
         if kind:
             time.sleep(float(self.hp.cfg["tarpit"]["fake_shell_delay_s"]))
             self.event(kind, "high", "OS command injection 'succeeded' on the decoy (canned output, nothing executed)",
-                       detail={"technique": "command-injection", "payload": host, "callbacks_recorded": callbacks},
+                       detail={"technique": "command-injection", "payload": host, "callbacks_recorded": callbacks, **cdetail},
                        once=("cmdi", host[:200]), ttl=60)
         self.text(200, out + "\n")
 
@@ -444,16 +461,21 @@ class Handler(BaseHTTPRequestHandler):
     def drip_sql(self):
         pw = self.tok("pw")
         seed = self.tok("reader")
+        extra, cdetail = self.canaries()
+        canary_rows = "".join(f"INSERT INTO `settings` VALUES ('{k}','{v}');\n" for k, v in extra)
 
         def gen():
             yield "-- MySQL dump 10.13  Distrib 8.0.35\n-- Host: localhost    Database: opsconsole\n"
             yield "INSERT INTO `users` VALUES (2,'svc_backup','backup@example.invalid','" + pw + "');\n"
+            if canary_rows:
+                yield canary_rows
             page = 0
             while True:
                 for p in decoys.fake_people(seed, page, 3):
                     yield f"INSERT INTO `users` VALUES ({p['id']},'{p['username']}','{p['email']}',NULL);\n"
                 page += 1
-        self.event("recon-bait", "medium", "Decoy database backup download started (honeytoken inside)", once=("sqlbackup",))
+        self.event("recon-bait", "medium", "Decoy database backup download started (honeytoken inside)",
+                   detail={"file": "database backup", **cdetail}, once=("sqlbackup",))
         self.drip("application/sql", gen(), "database backup")
 
     def users(self):

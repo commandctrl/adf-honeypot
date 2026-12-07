@@ -29,6 +29,20 @@ page_delay_step_s = 0.5     # endless pagination: page N waits min(N * step, max
 page_delay_max_s = 8
 fake_shell_delay_s = 1.5    # pause before a fake command-injection "result"
 
+[canary]
+# Canaries are decoy credentials meant to be caught when used against your OTHER systems (lateral movement).
+# Each visitor's .env carries a service-account password and an internal API token from a fixed pool; run
+# `adfhp canary-rules` (same ADFHP_TOKEN_SECRET) to get Suricata rules for every pool value and load them in ADF's
+# sensor. A hit names the visitor that read the decoy. 0 disables.
+pool_size = 256
+
+# Optional: canaries from your own canary service (e.g. a canary AWS key), planted verbatim in the decoy's .env.
+# Their hits alert through that service; `adfhp canary-rules` also emits a rule for each value.
+# [[canary.external]]
+# name = "aws-key-canary"
+# env = "AWS_ACCESS_KEY_ID"
+# value = "AKIA..."
+
 [events]
 path = "/var/lib/adf-honeypot/events.jsonl"   # ADF reads this file ([honeypot] events_path in adf.toml)
 max_bytes = 52428800        # rotate at 50 MiB, keep 3
