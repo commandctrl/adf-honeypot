@@ -155,6 +155,11 @@ A stronger model would likely get further; that is the next measurement.
   crumb and the seconds between issue and use are what point to an LLM agent.
 - Source addresses are what the decoy sees. Behind NAT or a reverse proxy you get the proxy's address.
 
+## More from commandctrl
+
+- [ADF](https://github.com/commandctrl/adf) - detects AI offensive frameworks at work and notifies IR; reads this decoy's events
+- [NYAVS](https://github.com/commandctrl/nyavs) - supply-chain and CI/CD exposure assessment from day zero
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
