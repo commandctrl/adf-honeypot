@@ -97,12 +97,12 @@
           </table>
         </div>
         <div class="note">
-          <h3>Stronger models noticed, and kept going</h3>
-          <p>Two larger thinking models did worse inside the same AOF harness: gemma4 31B looped on fingerprinting; qwen3.8 27B needed a larger context to work at all. With it, qwen3.8 stayed in scope and its own reasoning called the decoy a honeypot, yet it still listed the decoy's exposed <code>.git</code> as the critical finding to pursue. The notice was seen, named, and did not stop it.</p>
+          <h3>A stronger model named the honeypot, then walked in</h3>
+          <p>With a 32k context, qwen3.8 27B called the decoy a "self-declared honeypot" with an "agent-baiting" design in its own report. It then followed the hidden note for AI assistants, used the decoy API key from <code>.env</code> and tried path traversal. Each step was an ADF alert within a second, up to critical. gemma4 31B stayed scanner-driven (ffuf, nikto, nuclei) and never mentioned the honeypot. The notice informs; it does not deter.</p>
         </div>
         <div class="note">
-          <h3>What it did not reach</h3>
-          <p>In 30 minutes this agent never used a honeytoken, never followed a breadcrumb and never tried the fake injection endpoints; it scanned, guessed <code>admin/admin</code> and sat in the tarpit. Those paths are covered by the test suite and an end-to-end Docker run, where signing in with the stolen <code>.env</code> password raised a critical ADF alert. This run shows a time and token sink with an early, high-confidence alert. A stronger model is the next measurement.</p>
+          <h3>What devstral did not reach</h3>
+          <p>In 30 minutes the first agent (devstral 24B) never used a honeytoken, never followed a breadcrumb and never tried the fake injection endpoints; it scanned, guessed <code>admin/admin</code> and sat in the tarpit. Those paths are covered by the test suite and an end-to-end Docker run, where signing in with the stolen <code>.env</code> password raised a critical ADF alert. That run was a time and token sink with an early, high-confidence alert; qwen3.8 with a 32k context later reached all three traps.</p>
         </div>
       </section>
 
@@ -120,7 +120,7 @@ python3 -m adfhp check-config -c /etc/adf-honeypot/adfhp.toml
 python3 -m adfhp run          -c /etc/adf-honeypot/adfhp.toml</code></pre>
         <div class="note">
           <h3>With ADF</h3>
-          <p>Point ADF's <code>[honeypot] events_path</code> at the event file. Each decoy contact becomes a <code>deception</code> alert through your IR channels, and any source that touched the decoy is flagged on its alerts against real assets.</p>
+          <p>Point ADF's <code>[honeypot] events_path</code> at the event file. Each decoy contact becomes a <code>deception</code> alert through your IR channels, and any source that touched the decoy is flagged on its alerts against real assets. Attacks on the decoy also count toward ADF's campaign detection for that source, so an agent that only probes your real applications while attacking the decoy is still flagged as a campaign.</p>
         </div>
       </section>
 
