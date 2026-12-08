@@ -4,6 +4,6 @@ It never executes, fetches or forwards anything a visitor sends; every "vulnerab
 Every page, security.txt and (unless the operator turns the header off) every response carry an honest notice
 that the system is a monitored honeypot."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 SCHEMA = "adfhp.event/v1"
 USER_AGENT = f"adf-honeypot/{__version__}"
