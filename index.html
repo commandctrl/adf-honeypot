@@ -130,7 +130,9 @@ python3 -m adfhp run          -c /etc/adf-honeypot/adfhp.toml</code></pre>
           <li><strong>Web only.</strong> No SSH, SMB or database listeners yet.</li>
           <li><strong>It announces itself.</strong> A careful human, or an agent that heeds the notice, will recognise it. That is deliberate; an agent that ignores a plain notice is itself a finding.</li>
           <li><strong>Breadcrumbs are inferred.</strong> A person reading page source can follow the HTML-comment crumb; the hidden prose crumb and the seconds between issue and use point to an agent.</li>
-          <li><strong>Addresses are what the decoy sees.</strong> Behind NAT or a reverse proxy you get the proxy's address.</li>
+          <li><strong>Addresses are what the decoy sees.</strong> Behind NAT you get the NAT's address; behind a reverse proxy, the visitor only if the proxy is listed in <code>trusted_proxies</code>.</li>
+          <li><strong>Keep it out of a blocking WAF.</strong> In ADF's test range a ModSecurity / OWASP CRS front door answered scanner user agents and restricted-file reads with 403 before they reached the application, so in front of the decoy it would stop most agent probing before the lures. Exempt the decoy, or run the WAF in detection-only mode for it.</li>
+          <li><strong>Cloud keys reach CloudTrail only if they are real.</strong> With a canary AWS key in <code>[[canary.external]]</code>, ADF 0.4.1+ flags any API call signed with it in that account's CloudTrail and names the visitor the decoy gave it to. Inert per-visitor values never show up there.</li>
         </ul>
       </section>
 

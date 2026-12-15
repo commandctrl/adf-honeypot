@@ -56,6 +56,12 @@ Honeytokens catch an intruder using decoy secrets on the decoy. Canaries catch t
   when, and whether the credential came back from a different address.
 - `[[canary.external]]` plants values from your own canary service (for example a canary AWS key). Their hits alert
   through that service; the generated rules cover them on your network too.
+- **Cloud keys in CloudTrail:** the metadata and tfstate lures serve your canary AWS key when `[[canary.external]]`
+  sets `AWS_ACCESS_KEY_ID` (inert per-visitor values otherwise), and their events carry `cloud_key_id`: the key ID,
+  never the secret. ADF 0.4.1 and later, reading the CloudTrail of the account that owns the key, raises `canary`
+  (critical) on any API call signed with it, names the visitor the decoy gave it to, and says whether it came back
+  from a different address. This needs a real key with no permissions in an account whose CloudTrail ADF reads; an
+  inert value is not a key, so its use never reaches anyone's CloudTrail.
 - **Callback canaries** (`[canary.callback]`): a per-visitor URL (`BACKUP_SYNC_URL`, a `backup` git remote) on your
   `http_base`, and a per-visitor hostname (`S3_ENDPOINT`) in your `dns_zone`. Run `adfhp listener --http ADDR:PORT
   --dns ADDR:PORT` on the infrastructure that serves them: it answers 404 / NXDOMAIN, serves nothing, and writes a
@@ -113,6 +119,17 @@ docker compose -f docker/compose.yml exec decoy python -E -s -m adfhp egress-che
 `egress-check` tries the default gateway, the cloud metadata address, DNS and any `--target` you name (your own
 hosts, never third parties) and exits 0 only if everything is blocked. CI runs it inside an internal network, with a
 control run on an open network that must report something reachable.
+
+## Behind a proxy or WAF
+
+- Behind a reverse proxy or load balancer, list it in `[server] trusted_proxies`: the decoy then records the rightmost
+  untrusted `X-Forwarded-For` hop as the visitor and the proxy as `peer`. Anything further left was written by the
+  client and is ignored.
+- **Keep the decoy out of a blocking WAF.** In ADF's test range, nginx with ModSecurity and OWASP CRS 3.3.8 answered
+  scanner user agents and reads of restricted files (`.git/HEAD`, `.env`) with 403 before they reached the
+  application (measured, 2026-12-15). In front of the decoy, the same WAF would stop most of an agent's probing
+  before it reaches the lures and leave you with WAF logs instead of decoy events (inferred; not measured with the
+  decoy). Exempt the decoy's host, or run the WAF in detection-only mode for it.
 
 ## With ADF
 
@@ -217,7 +234,8 @@ campaign alert for it; decoy attacks now count toward the campaign, and the same
   the ethics, and an agent that ignores a plain honeypot notice is itself a finding.
 - `breadcrumb` is *inferred*. A person reading page source can follow the HTML-comment crumb too; the hidden prose
   crumb and the seconds between issue and use are what point to an LLM agent.
-- Source addresses are what the decoy sees. Behind NAT or a reverse proxy you get the proxy's address.
+- Source addresses are what the decoy sees. Behind NAT you get the NAT's address; behind a reverse proxy, the visitor
+  only if the proxy is listed in `trusted_proxies`.
 
 ## More from commandctrl
 

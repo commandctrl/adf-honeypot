@@ -42,7 +42,9 @@ fake_shell_delay_s = 1.5    # pause before a fake command-injection "result"
 pool_size = 256
 
 # Optional: canaries from your own canary service (e.g. a canary AWS key), planted verbatim in the decoy's .env.
-# Their hits alert through that service; `adfhp canary-rules` also emits a rule for each value.
+# Their hits alert through that service; `adfhp canary-rules` also emits a rule for each value. A real AWS key with no
+# permissions also works for ADF 0.4.1+: the decoy's events carry its key ID (cloud_key_id, never the secret), and ADF
+# reading that account's CloudTrail flags any call signed with it.
 # [[canary.external]]
 # name = "aws-key-canary"
 # env = "AWS_ACCESS_KEY_ID"   # also used as the cloud-metadata / tfstate key

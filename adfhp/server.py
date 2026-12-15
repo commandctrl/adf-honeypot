@@ -505,20 +505,27 @@ class Handler(BaseHTTPRequestHandler):
         self.json(401, {"error": "invalid_grant", "error_description": "Invalid user credentials"})
 
     def metadata(self, path: str, via: str):
-        code, body, ctype = decoys.metadata(path, self.cloud_creds())
+        creds = self.cloud_creds()
+        code, body, ctype = decoys.metadata(path, creds)
         if code == 200 and "security-credentials/" in path:
+            # cloud_key_id (the access key ID only, never the secret): ADF matches it against CloudTrail
             self.event("recon-bait", "high", f"Decoy cloud credentials served from instance metadata ({via})",
-                       detail={"file": "instance metadata credentials", "via": via}, once=("metadata", via))
+                       detail={"file": "instance metadata credentials", "via": via, "cloud_key_id": creds["key_id"]},
+                       once=("metadata", via))
         elif code == 200:
             self.event("recon-bait", "medium", f"Decoy instance metadata probed ({via})", once=("metadata-probe", via))
         return self.text(code, body, ctype)
 
     def s3_object(self, key: str):
+        creds = self.cloud_creds() if key.endswith("terraform.tfstate") else None
+        detail = {"file": clip(key, 120)}
+        if creds:
+            detail["cloud_key_id"] = creds["key_id"]
         self.event("recon-bait", "high", f"Decoy object downloaded from the bucket ({clip(key, 60)})",
-                    detail={"file": clip(key, 120)}, once=("s3obj", key[:60]))
+                   detail=detail, once=("s3obj", key[:60]))
         extra, _ = self.canaries()
-        if key.endswith("terraform.tfstate"):
-            return self.text(200, decoys.tfstate(self.cloud_creds(), extra), "application/json")
+        if creds:
+            return self.text(200, decoys.tfstate(creds, extra), "application/json")
         if key.endswith(".env.prod"):
             return self.text(200, decoys.dotenv(self.hp.ctx, self.tok("pw"), self.tok("api"), extra))
         if key.endswith(".sql.gz"):

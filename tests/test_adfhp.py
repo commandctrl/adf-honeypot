@@ -450,6 +450,9 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(json.loads(ssrf)["AccessKeyId"], "AKIAEXAMPLECANARY99")
         vias = sorted(e["detail"]["via"] for e in hp.events("recon-bait") if e["severity"] == "high")
         self.assertEqual(vias, ["direct", "ssrf"])
+        served = {e["detail"].get("cloud_key_id") for e in hp.events("recon-bait") if e["severity"] == "high"}
+        self.assertEqual(served, {"AKIAEXAMPLECANARY99"})        # ADF matches this ID against CloudTrail
+        self.assertNotIn("secret", json.dumps([e["detail"] for e in hp.events("recon-bait")]).lower())
 
     def test_bucket_listing_and_tfstate_carry_canaries(self):
         hp = self.live()
@@ -457,6 +460,9 @@ class ImprovementTests(unittest.TestCase):
         state = json.loads(hp.req("GET", f"/{decoys.S3_BUCKET}/infra/terraform.tfstate")[2])
         t = hp.srv.hp.tokens
         self.assertEqual(state["outputs"]["reports_ldap_password"]["value"], t.canary_value("pw", t.canary_slot("127.0.0.1", 256)))
+        tf = [e for e in hp.events("recon-bait") if e["detail"].get("file") == "infra/terraform.tfstate"]
+        self.assertEqual(tf[0]["detail"]["cloud_key_id"], state["outputs"]["backup_access_key_id"]["value"])   # inert key
+        self.assertRegex(tf[0]["detail"]["cloud_key_id"], r"^ASIA[0-9A-F]{16}$")
 
     def test_callback_canaries_and_listener(self):
         from adfhp.listener import Callbacks, DNSListener, HTTPListener
